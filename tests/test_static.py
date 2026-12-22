@@ -51,3 +51,16 @@ def test_static_assets_are_served(client) -> None:
 
 def test_unknown_route_returns_404(client) -> None:
     assert client.get("/does-not-exist").status_code == 404
+
+
+def test_index_includes_category_suggestions_and_report_table(client) -> None:
+    r = client.get("/")
+    assert r.status_code == 200
+    assert 'id="category-suggestions"' in r.text
+    assert 'id="report-form-table"' in r.text
+
+
+def test_service_worker_cache_bumped_to_v8(client) -> None:
+    r = client.get("/sw.js")
+    assert r.status_code == 200
+    assert '"spendit-shell-v8"' in r.text

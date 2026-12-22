@@ -253,3 +253,69 @@ def test_summary_includes_by_period_category_for_drilldown(client) -> None:
     # Sums per bucket match the flat by_period series.
     flat = {p["period"]: p["total"] for p in body["by_period"]}
     assert flat == {"2026-01": 15.0, "2026-02": 37.0}
+
+
+def test_create_expense_rejects_whitespace_only_category(client) -> None:
+    r = client.post("/api/expenses", json={"amount": 10.0, "category": "   "})
+    assert r.status_code == 422
+
+
+def test_create_expense_normalizes_and_groups_category_variations(client) -> None:
+    today = date.today().isoformat()
+    for raw, amt in [("food", 10.0), ("FOOD", 5.0), ("  fOoD ", 20.0)]:
+        r = client.post(
+            "/api/expenses", json={"amount": amt, "category": raw, "spent_at": today}
+        )
+        assert r.status_code == 201
+        assert r.json()["category"] == "Food"
+
+    listed = client.get("/api/expenses").json()
+    assert [e["category"] for e in listed] == ["Food", "Food", "Food"]
+
+    daily = client.get("/api/reports/summary", params={"period": "daily"}).json()
+    assert daily["by_category"] == [{"category": "Food", "total": 35.0, "count": 3}]
+
+
+def test_list_categories_returns_existing_normalized_suggestions(client) -> None:
+    assert client.get("/api/categories").json() == []
+
+    _seed(
+        client,
+        [
+            {"amount": 5.0, "category": "coffee"},
+            {"amount": 10.0, "category": "food"},
+            {"amount": 15.0, "category": "FOOD"},
+        ],
+    )
+    assert client.get("/api/categories").json() == ["Food", "Coffee"]
+
+
+def test_summary_includes_counts_per_category_and_period(client) -> None:
+    _seed(
+        client,
+        [
+            {"amount": 10.0, "category": "food", "spent_at": "2026-01-15"},
+            {"amount": 5.0, "category": "FOOD", "spent_at": "2026-01-20"},
+            {"amount": 7.0, "category": "transport", "spent_at": "2026-01-20"},
+            {"amount": 30.0, "category": "Food", "spent_at": "2026-02-10"},
+        ],
+    )
+
+    body = client.get(
+        "/api/reports/summary",
+        params={"period": "monthly", "start": "2026-01-01", "end": "2026-02-28"},
+    ).json()
+
+    assert body["by_category"] == [
+        {"category": "Food", "total": 45.0, "count": 3},
+        {"category": "Transport", "total": 7.0, "count": 1},
+    ]
+    assert body["by_period"] == [
+        {"period": "2026-01", "total": 22.0, "count": 3},
+        {"period": "2026-02", "total": 30.0, "count": 1},
+    ]
+    assert body["by_period_category"] == [
+        {"period": "2026-01", "category": "Food", "total": 15.0, "count": 2},
+        {"period": "2026-01", "category": "Transport", "total": 7.0, "count": 1},
+        {"period": "2026-02", "category": "Food", "total": 30.0, "count": 1},
+    ]

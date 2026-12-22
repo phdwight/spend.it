@@ -7,7 +7,13 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.models import Expense
-from app.schemas import CategoryTotal, ExpenseCreate, PeriodCategoryTotal, PeriodTotal
+from app.schemas import (
+    CategoryTotal,
+    ExpenseCreate,
+    PeriodCategoryTotal,
+    PeriodTotal,
+    normalize_category,
+)
 
 # SQLite strftime format strings keyed by reporting period.
 _PERIOD_FORMATS: dict[str, str] = {
@@ -37,7 +43,7 @@ def current_period_range(period: str, today: date | None = None) -> tuple[date, 
 def create_expense(session: Session, data: ExpenseCreate) -> Expense:
     expense = Expense(
         amount=data.amount,
-        category=data.category.strip(),
+        category=normalize_category(data.category),
         note=data.note.strip() if data.note else None,
         photo=data.photo or None,
         spent_at=data.spent_at or date.today(),
@@ -63,6 +69,21 @@ def list_expenses(
     return list(session.scalars(stmt).all())
 
 
+def list_categories(session: Session) -> list[str]:
+    """Return distinct normalized categories ordered by usage frequency, then name."""
+    norm_key = func.lower(func.trim(Expense.category))
+    stmt = (
+        select(norm_key)
+        .group_by(norm_key)
+        .order_by(func.count(Expense.id).desc(), norm_key.asc())
+    )
+    return [
+        normalize_category(row[0])
+        for row in session.execute(stmt)
+        if row[0] and row[0].strip()
+    ]
+
+
 def delete_expense(session: Session, expense_id: int) -> bool:
     result = session.execute(delete(Expense).where(Expense.id == expense_id))
     session.commit()
@@ -72,13 +93,22 @@ def delete_expense(session: Session, expense_id: int) -> bool:
 def totals_by_category(
     session: Session, start: date | None = None, end: date | None = None
 ) -> list[CategoryTotal]:
-    stmt = select(Expense.category, func.sum(Expense.amount))
+    norm_key = func.lower(func.trim(Expense.category))
+    stmt = select(norm_key, func.sum(Expense.amount), func.count(Expense.id))
     if start is not None:
         stmt = stmt.where(Expense.spent_at >= start)
     if end is not None:
         stmt = stmt.where(Expense.spent_at <= end)
-    stmt = stmt.group_by(Expense.category).order_by(func.sum(Expense.amount).desc())
-    return [CategoryTotal(category=row[0], total=float(row[1])) for row in session.execute(stmt)]
+    stmt = stmt.group_by(norm_key).order_by(func.sum(Expense.amount).desc(), norm_key.asc())
+    return [
+        CategoryTotal(
+            category=normalize_category(row[0]),
+            total=float(row[1]),
+            count=int(row[2]),
+        )
+        for row in session.execute(stmt)
+        if row[0] and row[0].strip()
+    ]
 
 
 def totals_by_period(
@@ -91,13 +121,16 @@ def totals_by_period(
         raise ValueError(f"Unsupported period '{period}'")
 
     bucket = func.strftime(_PERIOD_FORMATS[period], Expense.spent_at).label("bucket")
-    stmt = select(bucket, func.sum(Expense.amount))
+    stmt = select(bucket, func.sum(Expense.amount), func.count(Expense.id))
     if start is not None:
         stmt = stmt.where(Expense.spent_at >= start)
     if end is not None:
         stmt = stmt.where(Expense.spent_at <= end)
     stmt = stmt.group_by(bucket).order_by(bucket)
-    return [PeriodTotal(period=row[0], total=float(row[1])) for row in session.execute(stmt)]
+    return [
+        PeriodTotal(period=row[0], total=float(row[1]), count=int(row[2]))
+        for row in session.execute(stmt)
+    ]
 
 
 def totals_by_period_and_category(
@@ -111,15 +144,22 @@ def totals_by_period_and_category(
         raise ValueError(f"Unsupported period '{period}'")
 
     bucket = func.strftime(_PERIOD_FORMATS[period], Expense.spent_at).label("bucket")
-    stmt = select(bucket, Expense.category, func.sum(Expense.amount))
+    norm_key = func.lower(func.trim(Expense.category))
+    stmt = select(bucket, norm_key, func.sum(Expense.amount), func.count(Expense.id))
     if start is not None:
         stmt = stmt.where(Expense.spent_at >= start)
     if end is not None:
         stmt = stmt.where(Expense.spent_at <= end)
-    stmt = stmt.group_by(bucket, Expense.category).order_by(bucket, Expense.category)
+    stmt = stmt.group_by(bucket, norm_key).order_by(bucket, norm_key)
     return [
-        PeriodCategoryTotal(period=row[0], category=row[1], total=float(row[2]))
+        PeriodCategoryTotal(
+            period=row[0],
+            category=normalize_category(row[1]),
+            total=float(row[2]),
+            count=int(row[3]),
+        )
         for row in session.execute(stmt)
+        if row[1] and row[1].strip()
     ]
 
 

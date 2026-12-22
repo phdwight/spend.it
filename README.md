@@ -3,10 +3,12 @@
 A small **Progressive Web App** for tracking personal spending.
 Records save to a local **SQLite** database. Runs as a single **Docker** container.
 
-- Add expenses by **amount** + **category**, with optional note.
+- Add expenses by **amount** + **category** (automatically normalized and
+  suggested from existing entries), with optional note.
 - Enter past expenses **retroactively** with the date picker.
-- See **daily / monthly / yearly** totals and a per-category breakdown,
-  visualized with charts.
+- See **daily / monthly / yearly** totals, date range filters, and per-category
+  breakdowns in both **visual charts** (donut/bars, stacked/line) and
+  **statement tables** with CSV export.
 - **Installable** PWA with offline app shell — open in a browser, "Install app",
   and your data stays on your machine.
 
@@ -163,7 +165,8 @@ ignored). Both commands must be clean before opening a PR.
 | POST   | `/api/expenses`               | Create an expense (date optional)      |
 | GET    | `/api/expenses`               | List expenses (filters: `start`, `end`, `limit`) |
 | DELETE | `/api/expenses/{id}`          | Delete an expense                      |
-| GET    | `/api/reports/summary`        | Totals by category + by period (`period=daily\|monthly\|yearly`) |
+| GET    | `/api/categories`             | List existing normalized expense categories |
+| GET    | `/api/reports/summary`        | Totals & counts by category + period (`period=daily\|monthly\|yearly`, optional `start`, `end`) |
 | GET    | `/api/health`                 | Health check                           |
 
 Interactive docs: http://localhost:61700/docs

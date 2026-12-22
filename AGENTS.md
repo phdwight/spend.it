@@ -164,8 +164,8 @@ single client-side store.
 - **Logging.** Uvicorn defaults; compose pins JSON-file rotation at 10 MB × 3
   ([docker-compose.yml#L36-L40](docker-compose.yml#L36-L40)).
 - **Offline / PWA.** Service worker registers from the client
-  ([app/static/app.js#L498-L505](app/static/app.js#L498-L505)). The cache
-  name is `spendit-shell-v1` ([app/static/sw.js#L2](app/static/sw.js#L2)) and
+  ([app/static/app.js](app/static/app.js)). The cache
+  name is `spendit-shell-v8` ([app/static/sw.js#L2](app/static/sw.js#L2)) and
   must be bumped any time files in the `SHELL` array change, otherwise old
   clients keep serving stale assets.
 - **Healthcheck.** `/api/health` returns `{"status":"ok"}`
@@ -199,7 +199,7 @@ single client-side store.
 | Theme | Decision | Where |
 | ----- | -------- | ----- |
 | Privacy | No third-party network calls from the server. The only outbound asset is the Chart.js CDN, loaded by the browser. | [app/static/index.html#L12](app/static/index.html#L12) |
-| Domain model | One flat table `expenses`. No categories table; category is a free-text string trimmed on save. The category `<datalist>` is hint-only. | [app/models.py#L18](app/models.py#L18), [app/static/index.html#L34-L43](app/static/index.html#L34-L43) |
+| Domain model | One flat table `expenses`. No categories table; category is a free-text string normalized on save via `normalize_category` (`app/schemas.py`) and grouped case-insensitively in SQL. `GET /api/categories` returns existing normalized suggestions ordered by frequency. | [app/models.py#L18](app/models.py#L18), [app/schemas.py](app/schemas.py), [app/static/index.html](app/static/index.html) |
 | Reporting scope | "Headline total" and "By category" are scoped to the current period; the bar trend is unscoped. Tests assert both behaviors. | [app/main.py#L70-L86](app/main.py#L70-L86), [tests/test_api.py#L120-L165](tests/test_api.py#L120-L165) |
 | Photos | Resized client-side to ≤480 px JPEG quality `0.72`; stored as a `data:image/*` URL. Server-side cap is `_MAX_PHOTO_LEN = 1_500_000`. | [app/static/app.js#L67-L92](app/static/app.js#L67-L92), [app/schemas.py#L7-L9](app/schemas.py#L7-L9) |
 | Migrations | Additive ALTERs only; `_apply_lightweight_migrations` runs from `init_db`. | [app/database.py#L37-L57](app/database.py#L37-L57) |
@@ -273,6 +273,7 @@ app.main  -->  app.repository  -->  app.models  -->  app.database
 | ------- | ------------------ |
 | Domain types / column definitions | [app/models.py](app/models.py) |
 | API request/response shapes | [app/schemas.py](app/schemas.py) |
+| Category normalization | `normalize_category()` in [app/schemas.py](app/schemas.py) (mirrored in `app/static/app.js`) |
 | All SQL | [app/repository.py](app/repository.py) |
 | Period bucket formats (`%Y`, `%Y-%m`, `%Y-%m-%d`) | [app/repository.py#L13-L17](app/repository.py#L13-L17) |
 | Client-side state | `state` in [app/static/app.js#L26-L33](app/static/app.js#L26-L33) |

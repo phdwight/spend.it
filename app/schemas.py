@@ -10,6 +10,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 _MAX_PHOTO_LEN = 1_500_000
 
 
+def normalize_category(value: str) -> str:
+    """Trim, collapse whitespace, and normalize category capitalization."""
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        raise ValueError("Category must not be blank")
+    return " ".join(
+        "-".join(part[:1].upper() + part[1:].lower() for part in word.split("-"))
+        for word in cleaned.split(" ")
+    )
+
+
 class ExpenseCreate(BaseModel):
     amount: float = Field(gt=0, description="Spending amount, must be positive")
     category: str = Field(min_length=1, max_length=64)
@@ -23,6 +34,19 @@ class ExpenseCreate(BaseModel):
         default=None,
         description="Date the spending occurred. Defaults to today if omitted.",
     )
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _strip_category(cls, v: object) -> object:
+        # Collapse whitespace before length checks so padded inputs pass.
+        if isinstance(v, str):
+            return " ".join(v.strip().split())
+        return v
+
+    @field_validator("category")
+    @classmethod
+    def _normalize_category(cls, v: str) -> str:
+        return normalize_category(v)
 
     @field_validator("photo")
     @classmethod
@@ -49,17 +73,20 @@ class ExpenseRead(BaseModel):
 class CategoryTotal(BaseModel):
     category: str
     total: float
+    count: int = 0
 
 
 class PeriodTotal(BaseModel):
     period: str  # "YYYY-MM-DD" | "YYYY-MM" | "YYYY"
     total: float
+    count: int = 0
 
 
 class PeriodCategoryTotal(BaseModel):
     period: str
     category: str
     total: float
+    count: int = 0
 
 
 class SummaryReport(BaseModel):

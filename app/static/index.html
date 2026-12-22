@@ -56,38 +56,171 @@
 
       <!-- Reports view -->
       <section class="view" id="view-reports" hidden>
-        <h2 class="view-title">Reports</h2>
-
-        <div class="period-toggle" role="tablist" aria-label="Report period">
-          <button type="button" class="chip is-active" data-period="daily" role="tab">Daily</button>
-          <button type="button" class="chip" data-period="monthly" role="tab">Monthly</button>
-          <button type="button" class="chip" data-period="yearly" role="tab">Yearly</button>
-        </div>
-
-        <div class="totals">
-          <div class="totals__item">
-            <span class="totals__label" id="grand-total-label">Today's total</span>
-            <span id="grand-total" class="totals__value maskable">—</span>
-          </div>
-          <div class="totals__item">
-            <span class="totals__label">Top category</span>
-            <span id="top-category" class="totals__value">—</span>
-          </div>
-          <div class="totals__item">
-            <span class="totals__label">Entries</span>
-            <span id="entries-count" class="totals__value">—</span>
+        <div class="reports-head">
+          <h2 class="view-title">Reports</h2>
+          <div class="form-toggle" role="tablist" aria-label="Report format">
+            <button type="button" class="form-toggle__btn is-active" data-report-form="charts" role="tab" aria-selected="true">Charts</button>
+            <button type="button" class="form-toggle__btn" data-report-form="table" role="tab" aria-selected="false">Table</button>
           </div>
         </div>
 
-        <div class="charts">
-          <div class="chart-wrap">
-            <h3 id="category-title">By category — today</h3>
-            <canvas id="chart-category" aria-label="Spending by category"></canvas>
+        <div class="reports-controls">
+          <div class="period-toggle" role="tablist" aria-label="Report period">
+            <button type="button" class="chip is-active" data-period="daily" role="tab" aria-selected="true">Daily</button>
+            <button type="button" class="chip" data-period="monthly" role="tab" aria-selected="false">Monthly</button>
+            <button type="button" class="chip" data-period="yearly" role="tab" aria-selected="false">Yearly</button>
           </div>
-          <div class="chart-wrap">
-            <h3 id="period-title">Daily totals</h3>
-            <p class="chart-hint">Tip: click a bar to drill into that period.</p>
-            <canvas id="chart-period" aria-label="Spending over time"></canvas>
+          <button type="button" class="filter-btn" id="range-btn" aria-expanded="false" aria-controls="range-panel">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="18" rx="2"></rect>
+              <path d="M16 2v4M8 2v4M3 10h18"></path>
+            </svg>
+            <span id="range-btn-label">Range</span>
+          </button>
+        </div>
+
+        <div class="range-panel" id="range-panel" hidden>
+          <div class="preset-row" role="group" aria-label="Quick date ranges">
+            <button type="button" class="preset-pill is-active" data-range-preset="current">Current</button>
+            <button type="button" class="preset-pill" data-range-preset="7d">Last 7 days</button>
+            <button type="button" class="preset-pill" data-range-preset="30d">Last 30 days</button>
+            <button type="button" class="preset-pill" data-range-preset="all">All time</button>
+          </div>
+          <div class="range-inputs">
+            <label class="range-field">
+              <span>From</span>
+              <input id="report-start" type="date" />
+            </label>
+            <label class="range-field">
+              <span>To</span>
+              <input id="report-end" type="date" />
+            </label>
+          </div>
+        </div>
+
+        <div class="active-scope-banner" id="active-scope-banner" hidden>
+          <span id="active-scope-text"></span>
+          <button type="button" id="reset-scope-btn" class="scope-reset-btn">Reset ✕</button>
+        </div>
+
+        <p id="report-status" class="report-status" role="status" aria-live="polite" hidden></p>
+
+        <div class="report-hero">
+          <div class="report-hero__top">
+            <span class="report-hero__eyebrow" id="grand-total-label">Today's total</span>
+            <span class="delta-badge" id="period-delta" hidden></span>
+          </div>
+          <div class="report-hero__amount">
+            <span class="report-hero__cur maskable">PHP</span>
+            <span id="grand-total" class="report-hero__value maskable">—</span>
+          </div>
+          <div class="report-hero__stats">
+            <div class="hero-stat">
+              <span class="hero-stat__label">Entries</span>
+              <span id="entries-count" class="hero-stat__value">—</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat__label">Avg / entry</span>
+              <span id="avg-entry" class="hero-stat__value maskable">—</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat__label">Top spend</span>
+              <span class="hero-stat__value">
+                <span id="top-category">—</span>
+                <span id="top-category-share" class="hero-stat__sub"></span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Form 1: Visual charts + ranked share list -->
+        <div id="report-form-charts" class="report-form">
+          <div class="report-card">
+            <div class="report-card__head">
+              <h3 id="category-title">By category — today</h3>
+              <div class="mini-switch" role="group" aria-label="Category chart type">
+                <button type="button" class="mini-switch__btn is-active" data-cat-chart="doughnut" aria-pressed="true">Donut</button>
+                <button type="button" class="mini-switch__btn" data-cat-chart="bar" aria-pressed="false">Bars</button>
+              </div>
+            </div>
+            <div id="category-chart-stage" class="chart-stage">
+              <canvas id="chart-category" aria-label="Spending by category"></canvas>
+            </div>
+            <div id="category-empty" class="chart-empty" hidden>
+              <p id="category-empty-msg">No spending recorded in this period.</p>
+              <button type="button" id="category-empty-action" class="btn-outline" hidden>Switch to Monthly</button>
+            </div>
+            <div id="category-rank-list" class="cat-rank-list"></div>
+          </div>
+
+          <div class="report-card">
+            <div class="report-card__head">
+              <div>
+                <h3 id="period-title">Daily totals</h3>
+                <p class="chart-hint">Tap any bar or point to inspect that period.</p>
+              </div>
+              <div class="mini-switch" role="group" aria-label="Trend chart type">
+                <button type="button" class="mini-switch__btn is-active" data-trend-chart="bar" aria-pressed="true">Stacked</button>
+                <button type="button" class="mini-switch__btn" data-trend-chart="line" aria-pressed="false">Line</button>
+              </div>
+            </div>
+            <div id="period-chart-stage" class="chart-stage chart-stage--trend">
+              <canvas id="chart-period" aria-label="Spending over time"></canvas>
+            </div>
+            <div id="period-empty" class="chart-empty" hidden>
+              <p>Add expenses to see your spending trend over time.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Form 2: Statement / Table view -->
+        <div id="report-form-table" class="report-form" hidden>
+          <div class="table-toolbar">
+            <span id="table-scope-caption" class="table-toolbar__caption">Showing active period</span>
+            <button type="button" id="export-csv-btn" class="btn-outline">Export CSV</button>
+          </div>
+
+          <div class="report-card report-card--table">
+            <div class="report-card__head">
+              <h3>Category statement</h3>
+            </div>
+            <div class="table-scroll">
+              <table class="report-table" id="table-category">
+                <thead>
+                  <tr>
+                    <th scope="col">Category</th>
+                    <th scope="col" class="num">Entries</th>
+                    <th scope="col" class="num">Share</th>
+                    <th scope="col" class="num">Total</th>
+                  </tr>
+                </thead>
+                <tbody id="table-category-body"></tbody>
+                <tfoot id="table-category-foot"></tfoot>
+              </table>
+            </div>
+          </div>
+
+          <div class="report-card report-card--table">
+            <div class="report-card__head">
+              <div>
+                <h3>Period history</h3>
+                <p class="chart-hint">Tap a period row to filter the category breakdown above.</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="report-table report-table--interactive" id="table-period">
+                <thead>
+                  <tr>
+                    <th scope="col">Period</th>
+                    <th scope="col">Top</th>
+                    <th scope="col" class="num">Entries</th>
+                    <th scope="col" class="num">vs Prev</th>
+                    <th scope="col" class="num">Total</th>
+                  </tr>
+                </thead>
+                <tbody id="table-period-body"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -143,8 +276,13 @@
         </label>
 
         <label class="field">
-          <span>Category</span>
-          <input id="category" name="category" type="text" list="category-options" required placeholder="Food, Transport…" />
+          <span>Date</span>
+          <input id="spent_at" name="spent_at" type="date" required />
+        </label>
+
+        <div class="field field--wide">
+          <label for="category">Category</label>
+          <input id="category" name="category" type="text" list="category-options" maxlength="64" required placeholder="e.g. Food, Transport…" />
           <datalist id="category-options">
             <option value="Food"></option>
             <option value="Transport"></option>
@@ -155,12 +293,9 @@
             <option value="Shopping"></option>
             <option value="Other"></option>
           </datalist>
-        </label>
-
-        <label class="field">
-          <span>Date</span>
-          <input id="spent_at" name="spent_at" type="date" required />
-        </label>
+          <div id="category-suggestions" class="cat-suggest" role="listbox" aria-label="Suggested categories"></div>
+          <span id="category-hint" class="cat-hint" aria-live="polite"></span>
+        </div>
 
         <label class="field field--wide">
           <span>Note <em>(optional)</em></span>
