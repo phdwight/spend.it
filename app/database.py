@@ -53,3 +53,20 @@ def _apply_lightweight_migrations() -> None:
     if "photo" not in existing_cols:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE expenses ADD COLUMN photo TEXT"))
+
+    from app.schemas import normalize_category
+
+    with engine.begin() as conn:
+        raw_categories = [
+            row[0] for row in conn.execute(text("SELECT DISTINCT category FROM expenses"))
+        ]
+        for raw_cat in raw_categories:
+            try:
+                normalized = normalize_category(raw_cat or "")
+            except ValueError:
+                normalized = "Other"
+            if raw_cat != normalized:
+                conn.execute(
+                    text("UPDATE expenses SET category = :norm WHERE category IS :raw"),
+                    {"norm": normalized, "raw": raw_cat},
+                )

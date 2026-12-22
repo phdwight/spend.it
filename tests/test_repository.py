@@ -4,9 +4,12 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
+from sqlalchemy import text
 
 from app import repository
-from app.schemas import ExpenseCreate
+from app.database import init_db
+from app.models import Expense
+from app.schemas import ExpenseCreate, normalize_category
 
 
 def _make(session, amount: float, category: str, spent_at: date, note: str | None = None):
@@ -202,3 +205,121 @@ def test_totals_by_period_and_category_rejects_unknown_period(db_session) -> Non
 
 def test_totals_by_period_and_category_empty_db(db_session) -> None:
     assert repository.totals_by_period_and_category(db_session, "daily") == []
+
+
+# ---------- category normalization, grouping & suggestions ----------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("food", "Food"),
+        ("FOOD", "Food"),
+        ("  fOoD  ", "Food"),
+        ("eating   out", "Eating Out"),
+        ("wi-fi", "Wi-Fi"),
+        ("don't", "Don't"),
+        ("C0", "C0"),
+    ],
+)
+def test_normalize_category_cases(raw, expected) -> None:
+    assert normalize_category(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_normalize_category_rejects_blank(raw) -> None:
+    with pytest.raises(ValueError):
+        normalize_category(raw)
+
+
+def test_create_expense_normalizes_category_variations(db_session) -> None:
+    today = date.today()
+    a = _make(db_session, 10.0, "food", today)
+    b = _make(db_session, 12.0, "FOOD", today)
+    c = _make(db_session, 15.0, "  eating   out ", today)
+    assert [a.category, b.category, c.category] == ["Food", "Food", "Eating Out"]
+
+
+def test_totals_by_category_groups_case_variations_and_counts(db_session) -> None:
+    db_session.add_all(
+        [
+            Expense(amount=10.0, category="food", spent_at=date(2026, 1, 1)),
+            Expense(amount=5.0, category="Food", spent_at=date(2026, 1, 2)),
+            Expense(amount=20.0, category="  FOOD ", spent_at=date(2026, 1, 3)),
+            Expense(amount=15.0, category="transport", spent_at=date(2026, 1, 4)),
+        ]
+    )
+    db_session.commit()
+
+    totals = repository.totals_by_category(db_session)
+    assert [(t.category, t.total, t.count) for t in totals] == [
+        ("Food", 35.0, 3),
+        ("Transport", 15.0, 1),
+    ]
+
+
+def test_totals_by_period_and_category_groups_case_variations_and_counts(db_session) -> None:
+    db_session.add_all(
+        [
+            Expense(amount=10.0, category="food", spent_at=date(2026, 1, 15)),
+            Expense(amount=15.0, category="FOOD", spent_at=date(2026, 1, 20)),
+        ]
+    )
+    db_session.commit()
+
+    rows = repository.totals_by_period_and_category(db_session, "monthly")
+    assert [(r.period, r.category, r.total, r.count) for r in rows] == [
+        ("2026-01", "Food", 25.0, 2)
+    ]
+
+    by_period = repository.totals_by_period(db_session, "monthly")
+    assert [(p.period, p.total, p.count) for p in by_period] == [("2026-01", 25.0, 2)]
+
+
+def test_list_categories_orders_by_frequency_then_name(db_session) -> None:
+    assert repository.list_categories(db_session) == []
+
+    db_session.add_all(
+        [
+            Expense(amount=1.0, category="food", spent_at=date(2026, 1, 1)),
+            Expense(amount=2.0, category="FOOD", spent_at=date(2026, 1, 2)),
+            Expense(amount=3.0, category="Food", spent_at=date(2026, 1, 3)),
+            Expense(amount=4.0, category="transport", spent_at=date(2026, 1, 4)),
+            Expense(amount=5.0, category="Transport", spent_at=date(2026, 1, 5)),
+            Expense(amount=6.0, category="bills", spent_at=date(2026, 1, 6)),
+            Expense(amount=7.0, category="BILLS", spent_at=date(2026, 1, 7)),
+        ]
+    )
+    db_session.commit()
+
+    assert repository.list_categories(db_session) == ["Food", "Bills", "Transport"]
+
+
+def test_lightweight_migration_normalizes_existing_categories(db_session) -> None:
+    db_session.execute(
+        text(
+            "INSERT INTO expenses (amount, category, note, spent_at, created_at) "
+            "VALUES (:a1, :c1, NULL, '2026-01-01', '2026-01-01 00:00:00'),"
+            " (:a2, :c2, NULL, '2026-01-02', '2026-01-02 00:00:00'),"
+            " (:a3, :c3, NULL, '2026-01-03', '2026-01-03 00:00:00')"
+        ),
+        {
+            "a1": 10.0,
+            "c1": "food",
+            "a2": 20.0,
+            "c2": "  EATING  OUT ",
+            "a3": 30.0,
+            "c3": "   ",
+        },
+    )
+    db_session.commit()
+
+    init_db()
+    db_session.expire_all()
+    cats = [
+        row[0]
+        for row in db_session.execute(
+            text("SELECT category FROM expenses ORDER BY spent_at ASC")
+        )
+    ]
+    assert cats == ["Food", "Eating Out", "Other"]
