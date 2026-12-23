@@ -37,7 +37,7 @@ spend.it/
         ├── styles.css
         ├── manifest.webmanifest
         ├── sw.js
-        └── icons/icon.svg
+        └── icons/       # SVG, favicon-32, apple-touch-icon, 192/512 + maskable PNGs
 ```
 
 The architecture follows a thin-route + repository pattern:
@@ -173,10 +173,14 @@ Interactive docs: http://localhost:61700/docs
 
 ## Install as a PWA
 
-1. Open the site in Chrome / Edge / Safari.
-2. Use the browser's **Install app** option (address bar or share menu).
-3. Launch from your home screen / app launcher — the shell works offline; data
-   syncs whenever the backend is reachable.
+1. Open the site in Chrome / Edge / Safari (over HTTPS, or `localhost`).
+2. Tap the **Install** button in the header (or the browser's **Install app** /
+   iOS **Share → Add to Home Screen** option).
+3. Launch from your home screen or app launcher — app shortcuts jump directly to
+   **Add spending** (`/?action=add`) or **View reports** (`/?view=reports`).
+4. The app shell works offline with full PNG, maskable, and Apple Touch icons,
+   prompts before applying service-worker updates, and queues new expenses in
+   `localStorage` while offline — automatically syncing them when reconnected.
 
 ## Notes
 

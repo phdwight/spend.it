@@ -24,7 +24,11 @@
   };
 
   function must2xx(res) {
-    if (!res.ok) throw new Error(`Request failed: ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`Request failed: ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return res.json();
   }
 
@@ -135,11 +139,170 @@
     el.hidden = !msg;
   }
 
+  const OUTBOX_KEY = "spendit.outbox.v1";
+  let flushingOutbox = false;
+  let outboxNotice = "";
+
+  function readOutbox() {
+    try {
+      const raw = localStorage.getItem(OUTBOX_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function writeOutbox(items) {
+    try {
+      localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+      return true;
+    } catch (err) {
+      console.warn("Could not persist offline outbox:", err);
+      return false;
+    }
+  }
+
+  function enqueueExpense(payload) {
+    const items = readOutbox();
+    const localId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    items.unshift({ localId, payload, queuedAt: new Date().toISOString() });
+    if (!writeOutbox(items)) return false;
+    outboxNotice = "";
+    state.page = 1;
+    syncOfflineBanner();
+    renderListPage();
+    syncCategorySuggestions();
+    return true;
+  }
+
+  function removeOutboxItem(localId) {
+    const next = readOutbox().filter((it) => it.localId !== localId);
+    if (!writeOutbox(next)) {
+      outboxNotice = "Could not update offline queue storage.";
+    }
+    syncOfflineBanner();
+    renderListPage();
+    syncCategorySuggestions();
+  }
+
+  function syncOfflineBanner() {
+    const banner = $("#offline-banner");
+    const text = $("#offline-banner-text");
+    const syncBtn = $("#sync-now-btn");
+    if (!banner || !text || !syncBtn) return;
+
+    const queued = readOutbox().length;
+    const online = navigator.onLine !== false;
+    const suffix = outboxNotice ? ` ${outboxNotice}` : "";
+    if (!online) {
+      text.textContent = (queued
+        ? `Offline — ${queued} ${queued === 1 ? "entry" : "entries"} queued to sync.`
+        : "You are offline. New entries will sync when reconnected.") + suffix;
+      syncBtn.hidden = true;
+      banner.hidden = false;
+    } else if (queued > 0) {
+      text.textContent =
+        `${queued} queued ${queued === 1 ? "entry" : "entries"} waiting to sync.${suffix}`;
+      syncBtn.hidden = false;
+      syncBtn.disabled = flushingOutbox;
+      syncBtn.textContent = flushingOutbox ? "Syncing…" : "Sync now";
+      banner.hidden = false;
+    } else if (outboxNotice) {
+      text.textContent = outboxNotice;
+      syncBtn.hidden = true;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+  }
+
+  async function runFlushPass() {
+    if (flushingOutbox || navigator.onLine === false) {
+      syncOfflineBanner();
+      return;
+    }
+    // Snapshot oldest-first (FIFO) so SQLite id DESC preserves creation order.
+    const toProcess = [...readOutbox()].reverse();
+    if (!toProcess.length) {
+      syncOfflineBanner();
+      return;
+    }
+
+    flushingOutbox = true;
+    outboxNotice = "";
+    syncOfflineBanner();
+    let synced = 0;
+    let droppedInvalid = 0;
+
+    for (const item of toProcess) {
+      // Skip items discarded by the user while an earlier POST was in flight.
+      if (!readOutbox().some((x) => x.localId === item.localId)) continue;
+      try {
+        await API.create(item.payload);
+        const next = readOutbox().filter((x) => x.localId !== item.localId);
+        if (!writeOutbox(next)) {
+          outboxNotice = "Synced an entry, but storage update failed. Avoid reloading to prevent duplicates.";
+          break;
+        }
+        synced += 1;
+      } catch (err) {
+        if (err && err.status === 422) {
+          console.warn("Dropped invalid queued expense:", err);
+          const next = readOutbox().filter((x) => x.localId !== item.localId);
+          writeOutbox(next);
+          droppedInvalid += 1;
+          continue;
+        }
+        if (
+          !err ||
+          !err.status ||
+          err.status >= 500 ||
+          err.status === 401 ||
+          err.status === 403
+        ) {
+          break;
+        }
+        console.error("Failed syncing queued expense:", err);
+        outboxNotice = "Some queued entries could not sync yet.";
+        break;
+      }
+    }
+
+    if (droppedInvalid > 0) {
+      outboxNotice = `Dropped ${droppedInvalid} invalid queued ${
+        droppedInvalid === 1 ? "entry" : "entries"
+      }.`;
+    }
+
+    flushingOutbox = false;
+    syncOfflineBanner();
+    if (synced > 0) {
+      await refreshAll();
+    } else {
+      renderListPage();
+    }
+  }
+
+  async function flushOutbox() {
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      await navigator.locks.request("spendit-outbox", { ifAvailable: true }, async (lock) => {
+        if (!lock) return;
+        await runFlushPass();
+      });
+      return;
+    }
+    await runFlushPass();
+  }
+
   // ---------- category suggestions ----------
   function buildCategoryPool() {
     const seen = new Set();
     const pool = [];
-    for (const cat of state.categories) {
+    const queuedCats = readOutbox()
+      .map((it) => it && it.payload && it.payload.category)
+      .filter(Boolean);
+    for (const cat of [...queuedCats, ...state.categories]) {
       const norm = normalizeCategory(cat);
       const key = norm.toLowerCase();
       if (!norm || seen.has(key)) continue;
@@ -392,16 +555,40 @@
         return;
       }
 
-      try {
-        await API.create(payload);
+      const finishSaved = (msg) => {
         form.reset();
         $("#spent_at").value = localIsoDate();
         clearPhoto();
         syncCategorySuggestions();
-        setStatus("Saved.", "success");
+        setStatus(msg, "success");
         closeSheet();
+      };
+
+      const tryQueueOffline = () => {
+        if (enqueueExpense(payload)) {
+          finishSaved("Saved offline — queued to sync.");
+        } else {
+          setStatus(
+            "Could not save offline (storage full). Remove photo or retry online.",
+            "error"
+          );
+        }
+      };
+
+      if (navigator.onLine === false) {
+        tryQueueOffline();
+        return;
+      }
+
+      try {
+        await API.create(payload);
+        finishSaved("Saved.");
         await refreshAll();
       } catch (err) {
+        if (!err || !err.status) {
+          tryQueueOffline();
+          return;
+        }
         console.error(err);
         setStatus("Could not save. Try again.", "error");
       }
@@ -723,16 +910,22 @@
   }
 
   async function refreshList() {
-    const items = await API.list("?limit=1000");
-    state.listItems = items;
-    const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+    try {
+      const items = await API.list("?limit=1000");
+      state.listItems = items;
+    } catch (err) {
+      console.error(err);
+    }
+    const combinedLen = readOutbox().length + state.listItems.length;
+    const pageCount = Math.max(1, Math.ceil(combinedLen / PAGE_SIZE));
     if (state.page > pageCount) state.page = pageCount;
     if (state.page < 1) state.page = 1;
     renderListPage();
   }
 
   function renderListPage() {
-    const items = state.listItems;
+    const queued = readOutbox().map((q) => ({ ...q.payload, _localId: q.localId, _queued: true }));
+    const items = [...queued, ...state.listItems];
     const list = $("#expense-list");
     list.innerHTML = "";
     $("#empty-state").hidden = items.length > 0;
@@ -744,11 +937,12 @@
 
     for (const it of pageItems) {
       const card = document.createElement("div");
-      card.className = "account-card";
+      card.className = "account-card" + (it._queued ? " account-card--queued" : "");
       card.innerHTML = `
-        <button class="account-card__void" type="button" aria-label="Delete this entry">✕</button>
+        <button class="account-card__void" type="button"></button>
         <h3 class="account-card__name"></h3>
         <p class="account-card__sub"></p>
+        <span class="queued-badge" hidden>Pending sync</span>
         <p class="account-card__note" hidden></p>
         <div class="account-card__photo" hidden>
           <a target="_blank" rel="noopener noreferrer">
@@ -760,9 +954,22 @@
           <span class="account-card__label">Amount spent</span>
         </div>
       `;
+      const voidBtn = card.querySelector(".account-card__void");
+      voidBtn.textContent = "✕";
+      voidBtn.setAttribute(
+        "aria-label",
+        it._queued ? "Discard queued entry" : "Delete this entry"
+      );
+
       card.querySelector(".account-card__name").textContent = it.category;
-      card.querySelector(".account-card__sub").textContent = formatReceiptDate(it.spent_at);
+      card.querySelector(".account-card__sub").textContent = formatReceiptDate(
+        it.spent_at || localIsoDate()
+      );
       card.querySelector(".account-card__value").textContent = fmt(it.amount);
+
+      if (it._queued) {
+        card.querySelector(".queued-badge").hidden = false;
+      }
 
       const noteEl = card.querySelector(".account-card__note");
       if (it.note) {
@@ -771,7 +978,7 @@
       }
 
       const photoWrap = card.querySelector(".account-card__photo");
-      if (it.photo) {
+      if (typeof it.photo === "string" && /^data:image\/(?!svg\+xml)/i.test(it.photo)) {
         const link = photoWrap.querySelector("a");
         const img = photoWrap.querySelector("img");
         link.href = it.photo;
@@ -779,7 +986,11 @@
         photoWrap.hidden = false;
       }
 
-      card.querySelector(".account-card__void").addEventListener("click", async () => {
+      voidBtn.addEventListener("click", async () => {
+        if (it._queued) {
+          removeOutboxItem(it._localId);
+          return;
+        }
         if (!confirm("Delete this entry?")) return;
         try {
           await API.remove(it.id);
@@ -819,7 +1030,8 @@
     }
     if (next) {
       next.addEventListener("click", () => {
-        const pageCount = Math.max(1, Math.ceil(state.listItems.length / PAGE_SIZE));
+        const combinedLen = readOutbox().length + state.listItems.length;
+        const pageCount = Math.max(1, Math.ceil(combinedLen / PAGE_SIZE));
         if (state.page < pageCount) {
           state.page += 1;
           renderListPage();
@@ -1625,35 +1837,200 @@
   }
 
   async function refreshAll() {
-    await Promise.all([refreshReport(), refreshList(), refreshCategories()]);
+    await Promise.allSettled([refreshReport(), refreshList(), refreshCategories()]);
+    syncOfflineBanner();
+  }
+
+  // ---------- PWA helpers: greeting, install prompt, shortcuts, connectivity ----------
+  function updateGreeting() {
+    const el = $(".greet__hello");
+    if (!el) return;
+    const hour = new Date().getHours();
+    if (hour < 12) el.textContent = "Good morning,";
+    else if (hour < 18) el.textContent = "Good afternoon,";
+    else el.textContent = "Good evening,";
+  }
+
+  function isStandalone() {
+    return (
+      window.matchMedia("(display-mode: standalone)").matches ||
+      window.matchMedia("(display-mode: minimal-ui)").matches ||
+      window.navigator.standalone === true
+    );
+  }
+
+  function isIos() {
+    const ua = window.navigator.userAgent || "";
+    const touchMac =
+      (window.navigator.platform === "MacIntel" || /Macintosh/i.test(ua)) &&
+      window.navigator.maxTouchPoints > 1;
+    return /iphone|ipad|ipod/i.test(ua) || touchMac;
+  }
+
+  function initInstallPrompt() {
+    const installBtn = $("#install-btn");
+    const iosTip = $("#ios-install-tip");
+    const iosClose = $("#ios-tip-close");
+    if (!installBtn) return;
+
+    let deferredPrompt = null;
+
+    if (iosClose && iosTip) {
+      iosClose.addEventListener("click", () => {
+        iosTip.hidden = true;
+      });
+    }
+
+    if (isIos() && !isStandalone()) {
+      installBtn.hidden = false;
+    }
+
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      if (!isStandalone()) installBtn.hidden = false;
+    });
+
+    installBtn.addEventListener("click", async () => {
+      if (deferredPrompt) {
+        deferredPrompt.prompt();
+        try {
+          await deferredPrompt.userChoice;
+        } catch (_err) {
+          // Ignore dismissed prompt errors.
+        }
+        deferredPrompt = null;
+        installBtn.hidden = true;
+        return;
+      }
+      if (isIos() && !isStandalone() && iosTip) {
+        iosTip.hidden = !iosTip.hidden;
+      }
+    });
+
+    window.addEventListener("appinstalled", () => {
+      deferredPrompt = null;
+      installBtn.hidden = true;
+      if (iosTip) iosTip.hidden = true;
+    });
+  }
+
+  function applyLaunchParams() {
+    const params = new URLSearchParams(window.location.search);
+    const view = params.get("view");
+    const action = params.get("action");
+    if (!view && !action) return;
+
+    if (view === "reports") showView("reports");
+    if (action === "add") openSheet();
+    params.delete("view");
+    params.delete("action");
+    const rest = params.toString();
+    const nextUrl = `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+  }
+
+  function initConnectivity() {
+    const syncBtn = $("#sync-now-btn");
+    if (syncBtn) syncBtn.addEventListener("click", () => flushOutbox());
+    window.addEventListener("online", () => {
+      syncOfflineBanner();
+      flushOutbox();
+    });
+    window.addEventListener("offline", syncOfflineBanner);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && navigator.onLine !== false) {
+        flushOutbox();
+      }
+    });
+    syncOfflineBanner();
   }
 
   // ---------- service worker ----------
   function registerSW() {
     if (!("serviceWorker" in navigator)) return;
-    window.addEventListener("load", () => {
-      navigator.serviceWorker.register("/sw.js").catch((err) => {
-        console.warn("Service worker registration failed:", err);
+
+    const banner = $("#sw-update-banner");
+    const reloadBtn = $("#sw-reload-btn");
+    const dismissBtn = $("#sw-dismiss-btn");
+    let waitingWorker = null;
+    let reloadOnControllerChange = false;
+
+    const showUpdate = (worker) => {
+      waitingWorker = worker;
+      if (reloadBtn) reloadBtn.disabled = false;
+      if (banner) banner.hidden = false;
+    };
+
+    const watchInstalling = (installing) => {
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) {
+          showUpdate(installing);
+        }
       });
+    };
+
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", () => {
+        if (!waitingWorker) return;
+        reloadBtn.disabled = true;
+        reloadOnControllerChange = true;
+        waitingWorker.postMessage({ type: "SKIP_WAITING" });
+      });
+    }
+    if (dismissBtn && banner) {
+      dismissBtn.addEventListener("click", () => {
+        banner.hidden = true;
+      });
+    }
+
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (banner) banner.hidden = true;
+      waitingWorker = null;
+      if (reloadOnControllerChange) {
+        reloadOnControllerChange = false;
+        window.location.reload();
+      }
+    });
+
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" })
+        .then((reg) => {
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            showUpdate(reg.waiting);
+          }
+          if (reg.installing) {
+            watchInstalling(reg.installing);
+          }
+          reg.addEventListener("updatefound", () => {
+            watchInstalling(reg.installing);
+          });
+        })
+        .catch((err) => {
+          console.warn("Service worker registration failed:", err);
+        });
     });
   }
 
   // ---------- bootstrap ----------
   document.addEventListener("DOMContentLoaded", async () => {
+    updateGreeting();
     initForm();
     initTabs();
     initSheet();
     initEyeToggle();
     initReportControls();
     initPagination();
+    initInstallPrompt();
+    initConnectivity();
     syncRangeUi();
     applyPeriodLabels();
+    applyLaunchParams();
     registerSW();
-    try {
-      await refreshAll();
-    } catch (err) {
-      console.error(err);
-      setStatus("Could not load data.", "error");
+    await refreshAll();
+    if (navigator.onLine !== false && readOutbox().length > 0) {
+      await flushOutbox();
     }
   });
 })();
