@@ -1,7 +1,15 @@
-"""Sanity checks that the PWA shell and its required assets are served."""
+"""Sanity checks that the PWA shell, manifest, icons, and SW are served properly."""
 from __future__ import annotations
 
 import json
+import re
+import struct
+
+
+def _png_dimensions(raw: bytes) -> tuple[int, int]:
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "not a valid PNG signature"
+    assert raw[12:16] == b"IHDR", "missing PNG IHDR chunk"
+    return struct.unpack(">II", raw[16:24])
 
 
 def test_index_served_at_root(client) -> None:
@@ -27,15 +35,108 @@ def test_service_worker_served_at_root_scope(client) -> None:
     assert "self.addEventListener" in r.text
 
 
+def test_service_worker_cache_version_and_headers(client) -> None:
+    r = client.get("/sw.js")
+    assert r.status_code == 200
+    assert '"spendit-shell-v9"' in r.text
+    assert "no-cache" in r.headers.get("cache-control", "")
+    assert r.headers.get("service-worker-allowed") == "/"
+
+
 def test_manifest_is_valid_json_with_required_fields(client) -> None:
     r = client.get("/static/manifest.webmanifest")
     assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/manifest+json")
     data = json.loads(r.text)
-    for key in ("name", "short_name", "start_url", "display", "icons"):
+    for key in (
+        "id",
+        "name",
+        "short_name",
+        "description",
+        "start_url",
+        "scope",
+        "display",
+        "background_color",
+        "theme_color",
+        "categories",
+        "icons",
+        "shortcuts",
+    ):
         assert key in data, f"manifest missing '{key}'"
+    assert data["id"] == "/"
     assert data["start_url"] == "/"
+    assert data["scope"] == "/"
     assert data["display"] == "standalone"
-    assert len(data["icons"]) >= 1
+    assert data["background_color"] == "#ffffff"
+    assert data["theme_color"] == "#1f3a47"
+    assert len(data["icons"]) >= 5
+    assert len(data["shortcuts"]) >= 2
+
+    root_manifest = client.get("/manifest.webmanifest")
+    assert root_manifest.status_code == 200
+    assert root_manifest.headers["content-type"].startswith("application/manifest+json")
+    assert json.loads(root_manifest.text) == data
+
+
+def test_manifest_icons_and_shortcuts_are_valid(client) -> None:
+    data = json.loads(client.get("/static/manifest.webmanifest").text)
+    icons = data["icons"]
+
+    assert all(ic.get("purpose") != "any maskable" for ic in icons)
+    purposes = {(ic.get("sizes"), ic.get("type"), ic.get("purpose")) for ic in icons}
+    for required in (
+        ("192x192", "image/png", "any"),
+        ("512x512", "image/png", "any"),
+        ("192x192", "image/png", "maskable"),
+        ("512x512", "image/png", "maskable"),
+    ):
+        assert required in purposes, f"missing icon entry {required}"
+
+    to_check = list(icons)
+    for sc in data["shortcuts"]:
+        to_check.extend(sc.get("icons", []))
+
+    for ic in to_check:
+        res = client.get(ic["src"])
+        assert res.status_code == 200, ic["src"]
+        assert res.headers["content-type"].startswith(ic["type"]), ic["src"]
+        if ic["type"] == "image/png":
+            w_s, h_s = ic["sizes"].split("x")
+            assert _png_dimensions(res.content) == (int(w_s), int(h_s)), ic["src"]
+
+
+def test_html_head_pwa_metadata_matches_manifest(client) -> None:
+    html = client.get("/").text
+    manifest = json.loads(client.get("/static/manifest.webmanifest").text)
+
+    assert f'<meta name="theme-color" content="{manifest["theme_color"]}"' in html
+    assert '<meta name="description"' in html
+    assert '<meta name="apple-mobile-web-app-capable" content="yes"' in html
+    assert '<meta name="mobile-web-app-capable" content="yes"' in html
+    assert 'rel="apple-touch-icon"' in html
+    assert "/static/icons/apple-touch-icon.png" in html
+
+    for path in ("/static/icons/apple-touch-icon.png", "/apple-touch-icon.png"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert r.headers["content-type"].startswith("image/png"), path
+        assert _png_dimensions(r.content) == (180, 180), path
+
+    fav = client.get("/static/icons/favicon-32.png")
+    assert fav.status_code == 200
+    assert fav.headers["content-type"].startswith("image/png")
+    assert _png_dimensions(fav.content) == (32, 32)
+
+
+def test_all_service_worker_shell_assets_are_reachable(client) -> None:
+    sw_text = client.get("/sw.js").text
+    match = re.search(r"const\s+SHELL\s*=\s*\[(.*?)\];", sw_text, re.DOTALL)
+    assert match, "SHELL array not found in sw.js"
+    paths = re.findall(r'"(/[^"]*)"', match.group(1))
+    assert len(paths) >= 10
+    for path in paths:
+        r = client.get(path)
+        assert r.status_code == 200, f"SHELL asset unreachable: {path}"
 
 
 def test_static_assets_are_served(client) -> None:
@@ -58,9 +159,3 @@ def test_index_includes_category_suggestions_and_report_table(client) -> None:
     assert r.status_code == 200
     assert 'id="category-suggestions"' in r.text
     assert 'id="report-form-table"' in r.text
-
-
-def test_service_worker_cache_bumped_to_v8(client) -> None:
-    r = client.get("/sw.js")
-    assert r.status_code == 200
-    assert '"spendit-shell-v8"' in r.text

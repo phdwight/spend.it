@@ -164,10 +164,12 @@ single client-side store.
 - **Logging.** Uvicorn defaults; compose pins JSON-file rotation at 10 MB × 3
   ([docker-compose.yml#L36-L40](docker-compose.yml#L36-L40)).
 - **Offline / PWA.** Service worker registers from the client
-  ([app/static/app.js](app/static/app.js)). The cache
-  name is `spendit-shell-v8` ([app/static/sw.js#L2](app/static/sw.js#L2)) and
-  must be bumped any time files in the `SHELL` array change, otherwise old
-  clients keep serving stale assets.
+  ([app/static/app.js](app/static/app.js)) with a controlled `SKIP_WAITING`
+  update banner. The cache name is `spendit-shell-v9`
+  ([app/static/sw.js#L2](app/static/sw.js#L2)) and covers the full shell +
+  PNG/maskable/Apple Touch icon suite; `/api/*` remains strictly network-only
+  in the service worker. Expenses submitted offline are queued client-side in
+  `localStorage` (`spendit.outbox.v1`) and auto-synced when back online.
 - **Healthcheck.** `/api/health` returns `{"status":"ok"}`
   ([app/main.py#L91-L93](app/main.py#L91-L93)) and is wired into both the Docker
   `HEALTHCHECK` and the compose-level healthcheck.

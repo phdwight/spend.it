@@ -24,7 +24,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="spend.it", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="spend.it", version="1.1.0", lifespan=lifespan)
 
 
 # ---------- API ----------
@@ -106,7 +106,30 @@ def index() -> FileResponse:
 
 @app.get("/sw.js", include_in_schema=False)
 def service_worker() -> FileResponse:
-    return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript")
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Service-Worker-Allowed": "/",
+        },
+    )
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def manifest() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "manifest.webmanifest",
+        media_type="application/manifest+json",
+    )
+
+
+@app.get("/apple-touch-icon.png", include_in_schema=False)
+def apple_touch_icon() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "icons" / "apple-touch-icon.png",
+        media_type="image/png",
+    )
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
