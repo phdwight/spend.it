@@ -38,7 +38,7 @@ def test_service_worker_served_at_root_scope(client) -> None:
 def test_service_worker_cache_version_and_headers(client) -> None:
     r = client.get("/sw.js")
     assert r.status_code == 200
-    assert '"spendit-shell-v9"' in r.text
+    assert '"spendit-shell-v10"' in r.text
     assert "no-cache" in r.headers.get("cache-control", "")
     assert r.headers.get("service-worker-allowed") == "/"
 
@@ -159,3 +159,12 @@ def test_index_includes_category_suggestions_and_report_table(client) -> None:
     assert r.status_code == 200
     assert 'id="category-suggestions"' in r.text
     assert 'id="report-form-table"' in r.text
+
+
+def test_hidden_attribute_not_overridden_by_queued_badge(client) -> None:
+    css = client.get("/static/styles.css").text
+    assert "[hidden] { display: none !important; }" in css
+    assert ".queued-badge[hidden] { display: none; }" in css
+
+    js = client.get("/static/app.js").text
+    assert '<span class="queued-badge"' not in js

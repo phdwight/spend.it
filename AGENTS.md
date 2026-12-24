@@ -78,7 +78,7 @@ spend.it/
 │       ├── app.js             # IIFE: form, charts, receipt list, photo resize
 │       ├── styles.css         # All CSS; receipt block uses CSS mask scallops
 │       ├── manifest.webmanifest
-│       ├── sw.js              # Service worker; cache name `spendit-shell-v1`
+│       ├── sw.js              # Service worker; cache name `spendit-shell-v10`
 │       └── icons/icon.svg
 └── tests/
     ├── __init__.py
@@ -165,7 +165,7 @@ single client-side store.
   ([docker-compose.yml#L36-L40](docker-compose.yml#L36-L40)).
 - **Offline / PWA.** Service worker registers from the client
   ([app/static/app.js](app/static/app.js)) with a controlled `SKIP_WAITING`
-  update banner. The cache name is `spendit-shell-v9`
+  update banner. The cache name is `spendit-shell-v10`
   ([app/static/sw.js#L2](app/static/sw.js#L2)) and covers the full shell +
   PNG/maskable/Apple Touch icon suite; `/api/*` remains strictly network-only
   in the service worker. Expenses submitted offline are queued client-side in

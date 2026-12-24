@@ -942,7 +942,6 @@
         <button class="account-card__void" type="button"></button>
         <h3 class="account-card__name"></h3>
         <p class="account-card__sub"></p>
-        <span class="queued-badge" hidden>Pending sync</span>
         <p class="account-card__note" hidden></p>
         <div class="account-card__photo" hidden>
           <a target="_blank" rel="noopener noreferrer">
@@ -962,13 +961,15 @@
       );
 
       card.querySelector(".account-card__name").textContent = it.category;
-      card.querySelector(".account-card__sub").textContent = formatReceiptDate(
-        it.spent_at || localIsoDate()
-      );
+      const subEl = card.querySelector(".account-card__sub");
+      subEl.textContent = formatReceiptDate(it.spent_at || localIsoDate());
       card.querySelector(".account-card__value").textContent = fmt(it.amount);
 
       if (it._queued) {
-        card.querySelector(".queued-badge").hidden = false;
+        const badge = document.createElement("span");
+        badge.className = "queued-badge";
+        badge.textContent = "Pending sync";
+        subEl.after(badge);
       }
 
       const noteEl = card.querySelector(".account-card__note");

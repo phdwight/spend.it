@@ -1,5 +1,5 @@
 /* spend.it — service worker (offline-first shell, network-only API) */
-const CACHE = "spendit-shell-v9";
+const CACHE = "spendit-shell-v10";
 const SHELL = [
   "/",
   "/static/styles.css",
@@ -20,7 +20,7 @@ const CDN_ASSETS = [
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE).then(async (cache) => {
-      await cache.addAll(SHELL);
+      await cache.addAll(SHELL.map((url) => new Request(url, { cache: "reload" })));
       await Promise.allSettled(CDN_ASSETS.map((url) => cache.add(url)));
     })
   );
