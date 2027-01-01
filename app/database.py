@@ -50,9 +50,17 @@ def _apply_lightweight_migrations() -> None:
     if "expenses" not in inspector.get_table_names():
         return
     existing_cols = {c["name"] for c in inspector.get_columns("expenses")}
-    if "photo" not in existing_cols:
-        with engine.begin() as conn:
+    with engine.begin() as conn:
+        if "photo" not in existing_cols:
             conn.execute(text("ALTER TABLE expenses ADD COLUMN photo TEXT"))
+        if "client_id" not in existing_cols:
+            conn.execute(text("ALTER TABLE expenses ADD COLUMN client_id VARCHAR(64)"))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_expenses_client_id "
+                "ON expenses (client_id)"
+            )
+        )
 
     from app.schemas import normalize_category
 

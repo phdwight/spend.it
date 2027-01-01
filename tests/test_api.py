@@ -3,6 +3,11 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import pytest
+
+# Smallest payload the photo validator accepts: a base64 body with a raster type.
+_TINY_JPEG = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+
 
 def test_health_returns_ok(client) -> None:
     r = client.get("/api/health")
@@ -319,3 +324,212 @@ def test_summary_includes_counts_per_category_and_period(client) -> None:
         {"period": "2026-01", "category": "Transport", "total": 7.0, "count": 1},
         {"period": "2026-02", "category": "Food", "total": 30.0, "count": 1},
     ]
+
+
+# ---------- amount validation ----------
+
+
+@pytest.mark.parametrize("raw_amount", ["Infinity", "-Infinity", "NaN", "1e400", "1e13"])
+def test_create_expense_rejects_non_finite_or_absurd_amount(client, raw_amount) -> None:
+    """Python's JSON parser accepts Infinity/NaN; storing one would make every
+    later SUM (and so every report) fail to serialize."""
+    r = client.post(
+        "/api/expenses",
+        content=f'{{"amount": {raw_amount}, "category": "X"}}',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["loc"] == ["body", "amount"]
+    assert client.get("/api/expenses").json() == []
+    assert client.get("/api/reports/summary").status_code == 200
+
+
+def test_validation_errors_do_not_echo_the_rejected_input(client) -> None:
+    secret = "data:text/html;base64," + "QUJD" * 50
+    r = client.post("/api/expenses", json={"amount": 1.0, "category": "X", "photo": secret})
+    assert r.status_code == 422
+    assert secret not in r.text
+    assert set(r.json()["detail"][0]) == {"type", "loc", "msg"}
+
+
+# ---------- photo validation ----------
+
+
+def test_create_expense_accepts_and_returns_raster_photo(client) -> None:
+    r = client.post(
+        "/api/expenses", json={"amount": 1.0, "category": "X", "photo": _TINY_JPEG}
+    )
+    assert r.status_code == 201
+    assert r.json()["photo"] == _TINY_JPEG
+
+
+def test_create_expense_treats_empty_photo_as_none(client) -> None:
+    r = client.post("/api/expenses", json={"amount": 1.0, "category": "X", "photo": ""})
+    assert r.status_code == 201
+    assert r.json()["photo"] is None
+
+
+@pytest.mark.parametrize(
+    "photo",
+    [
+        "https://example.com/cat.png",
+        "javascript:alert(1)",
+        "data:text/html;base64,PGI+",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "data:image/svg+xml,<svg onload=alert(1)>",
+        "data:image/png,not-base64",
+        "data:image/png;base64,",
+        "data:image/png;base64,abc def",
+    ],
+)
+def test_create_expense_rejects_unsafe_or_malformed_photo(client, photo) -> None:
+    r = client.post("/api/expenses", json={"amount": 1.0, "category": "X", "photo": photo})
+    assert r.status_code == 422
+
+
+# ---------- idempotent create (client_id) ----------
+
+
+def test_create_expense_replay_with_same_client_id_is_not_duplicated(client) -> None:
+    payload = {
+        "amount": 42.0,
+        "category": "Food",
+        "spent_at": "2026-05-01",
+        "client_id": "3f1c9a52-7b0e-4c1d-9a55-0d2f6f6f8a11",
+    }
+    first = client.post("/api/expenses", json=payload)
+    assert first.status_code == 201
+
+    replay = client.post("/api/expenses", json=payload)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+
+    listed = client.get("/api/expenses")
+    assert len(listed.json()) == 1
+    assert listed.headers["x-total-count"] == "1"
+
+
+@pytest.mark.parametrize("client_id", ["short", "has space 123", "x" * 65, "semi;colon-123"])
+def test_create_expense_rejects_malformed_client_id(client, client_id) -> None:
+    r = client.post(
+        "/api/expenses", json={"amount": 1.0, "category": "X", "client_id": client_id}
+    )
+    assert r.status_code == 422
+
+
+# ---------- pagination ----------
+
+
+def test_list_expenses_pages_with_offset_and_reports_total(client) -> None:
+    _seed(
+        client,
+        [
+            {"amount": float(i + 1), "category": f"C{i + 1}", "spent_at": f"2026-01-0{i + 1}"}
+            for i in range(5)
+        ],
+    )
+
+    page1 = client.get("/api/expenses", params={"limit": 2})
+    page3 = client.get("/api/expenses", params={"limit": 2, "offset": 4})
+    beyond = client.get("/api/expenses", params={"limit": 2, "offset": 10})
+
+    assert [e["category"] for e in page1.json()] == ["C5", "C4"]
+    assert [e["category"] for e in page3.json()] == ["C1"]
+    assert beyond.json() == []
+    for r in (page1, page3, beyond):
+        assert r.headers["x-total-count"] == "5"
+
+
+def test_list_expenses_total_count_respects_date_filters(client) -> None:
+    _seed(
+        client,
+        [
+            {"amount": 1.0, "category": "A", "spent_at": "2026-01-01"},
+            {"amount": 2.0, "category": "B", "spent_at": "2026-02-15"},
+        ],
+    )
+    r = client.get("/api/expenses", params={"start": "2026-02-01", "limit": 1})
+    assert r.headers["x-total-count"] == "1"
+
+
+def test_list_expenses_rejects_out_of_range_offset(client) -> None:
+    assert client.get("/api/expenses", params={"offset": -1}).status_code == 422
+    # Beyond what SQLite can hold: must be a validation error, not a 500.
+    assert client.get("/api/expenses", params={"offset": 2**63}).status_code == 422
+    largest = client.get("/api/expenses", params={"offset": 2**63 - 1})
+    assert largest.status_code == 200 and largest.json() == []
+
+
+@pytest.mark.parametrize("expense_id", [0, -1, 2**63, -(2**63) - 1])
+def test_delete_expense_rejects_out_of_range_id(client, expense_id) -> None:
+    assert client.delete(f"/api/expenses/{expense_id}").status_code == 422
+
+
+def test_delete_expense_largest_valid_id_is_simply_missing(client) -> None:
+    assert client.delete(f"/api/expenses/{2**63 - 1}").status_code == 404
+
+
+# ---------- summary: caller-supplied "today" ----------
+
+
+def test_summary_current_period_follows_client_today(client) -> None:
+    """The server usually runs in UTC; a client east or west of it passes its
+    own date so "today" means the user's today."""
+    _seed(
+        client,
+        [
+            {"amount": 10, "category": "Food", "spent_at": "2026-03-14"},
+            {"amount": 20, "category": "Food", "spent_at": "2026-03-15"},
+            {"amount": 40, "category": "Food", "spent_at": "2026-04-01"},
+        ],
+    )
+
+    def total(period: str, today: str) -> float:
+        params = {"period": period, "today": today}
+        return client.get("/api/reports/summary", params=params).json()["grand_total"]
+
+    assert total("daily", "2026-03-14") == 10.0
+    assert total("daily", "2026-03-15") == 20.0
+    assert total("monthly", "2026-03-31") == 30.0
+    assert total("monthly", "2026-04-01") == 40.0
+    assert total("yearly", "2026-12-31") == 70.0
+    assert total("yearly", "2027-01-01") == 0.0
+
+
+def test_summary_explicit_range_ignores_client_today(client) -> None:
+    _seed(client, [{"amount": 10, "category": "Food", "spent_at": "2026-03-14"}])
+    params = {
+        "period": "daily",
+        "start": "2026-03-01",
+        "end": "2026-03-31",
+        "today": "2020-01-01",
+    }
+    body = client.get("/api/reports/summary", params=params).json()
+    assert body["grand_total"] == 10.0
+
+
+def test_summary_rejects_invalid_today(client) -> None:
+    r = client.get("/api/reports/summary", params={"period": "daily", "today": "yesterday"})
+    assert r.status_code == 422
+
+
+def test_summary_accepts_extreme_client_today(client) -> None:
+    r = client.get("/api/reports/summary", params={"period": "monthly", "today": "9999-12-15"})
+    assert r.status_code == 200
+    assert r.json()["grand_total"] == 0.0
+
+
+def test_create_expense_rejects_category_that_normalizes_past_the_column_limit(client) -> None:
+    """Lower-casing "İ" yields two characters, so 64 typed characters can
+    normalize to more than the 64 the column holds."""
+    category = "aİ" * 32
+    assert len(category) == 64
+    r = client.post("/api/expenses", json={"amount": 1.0, "category": category})
+    assert r.status_code == 422
+    assert client.get("/api/expenses").json() == []
+
+
+def test_create_expense_stores_category_exactly_as_it_reports_it(client) -> None:
+    created = client.post("/api/expenses", json={"amount": 1.0, "category": "ß-ßeta"}).json()
+    assert created["category"] == "ß-ßeta"
+    assert client.get("/api/categories").json() == ["ß-ßeta"]

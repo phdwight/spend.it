@@ -12,6 +12,12 @@
     "standalone",
     "minimal-ui"
   ],
+  "launch_handler": {
+    "client_mode": [
+      "navigate-existing",
+      "auto"
+    ]
+  },
   "background_color": "#ffffff",
   "theme_color": "#1f3a47",
   "categories": [
@@ -49,6 +55,29 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/static/screenshots/transactions-narrow.png",
+      "sizes": "824x1830",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Transactions list"
+    },
+    {
+      "src": "/static/screenshots/reports-narrow.png",
+      "sizes": "824x1830",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Spending reports"
+    },
+    {
+      "src": "/static/screenshots/reports-wide.png",
+      "sizes": "1280x800",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Spending reports on desktop"
     }
   ],
   "shortcuts": [

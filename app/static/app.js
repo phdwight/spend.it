@@ -2,26 +2,97 @@
 (() => {
   "use strict";
 
+  // A hung connection must not leave Save disabled or a sync stuck forever.
+  const REQUEST_TIMEOUT_MS = 20000;
+
+  // Every API call goes through here. Redirects are not followed: the API
+  // never redirects, so one means an auth proxy in front of the app wants the
+  // user to sign in again. That and 401/403 are reported as `authRequired`.
+  function timeoutSignal(ms) {
+    if (typeof AbortSignal.timeout === "function") return AbortSignal.timeout(ms);
+    // Older browsers (Safari < 16, Chrome < 103).
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  }
+
+  async function request(url, options = {}) {
+    let res;
+    try {
+      res = await fetch(url, {
+        redirect: "manual",
+        signal: timeoutSignal(REQUEST_TIMEOUT_MS),
+        ...options,
+      });
+    } catch (err) {
+      // Network failure or timeout (no `status` on the error). Whatever was
+      // known about an auth wall is now stale: the server is not answering.
+      state.authRequired = false;
+      throw err;
+    }
+    if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
+      state.authRequired = true;
+      const err = new Error("Sign-in required");
+      err.status = res.status || 401;
+      err.authRequired = true;
+      throw err;
+    }
+    state.authRequired = false;
+    return res;
+  }
+
   const API = {
-    list: (params = "") => fetch(`/api/expenses${params}`).then(must2xx),
+    // One page of expenses plus the total for paging (X-Total-Count header).
+    list: async (limit, offset) => {
+      const res = await request(`/api/expenses?limit=${limit}&offset=${offset}`);
+      const items = await must2xx(res);
+      // `total` is NaN when a proxy strips the header; resolveListTotal()
+      // then works the end of the list out from the pages it sees.
+      const header = res.headers.get("X-Total-Count");
+      return { items, total: header === null ? NaN : Number(header) };
+    },
     create: (body) =>
-      fetch("/api/expenses", {
+      request("/api/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }).then(must2xx),
     remove: (id) =>
-      fetch(`/api/expenses/${id}`, { method: "DELETE" }).then((r) => {
-        if (!r.ok && r.status !== 204) throw new Error("Delete failed");
+      request(`/api/expenses/${id}`, { method: "DELETE" }).then((r) => {
+        // 404 means it is already gone (deleted from another device or tab).
+        if (!r.ok && r.status !== 404) {
+          const err = new Error(`Delete failed: ${r.status}`);
+          err.status = r.status;
+          throw err;
+        }
       }),
-    categories: () => fetch("/api/categories").then(must2xx),
+    categories: () => request("/api/categories").then(must2xx),
     summary: (period, start = null, end = null) => {
-      const qs = new URLSearchParams({ period });
+      // The server usually runs in UTC; "today" must be the user's own date.
+      const qs = new URLSearchParams({ period, today: localIsoDate() });
       if (start) qs.set("start", start);
       if (end) qs.set("end", end);
-      return fetch(`/api/reports/summary?${qs.toString()}`).then(must2xx);
+      return request(`/api/reports/summary?${qs.toString()}`).then(must2xx);
     },
   };
+
+  // One read of a data route, to learn the state of the server right now:
+  // "ok", "auth" (an auth wall answered) or "down" (no answer, or an error).
+  // /api/health is not used because proxies often exempt health checks.
+  function probeServer() {
+    return request("/api/categories").then(
+      (res) => (res.ok ? "ok" : "down"),
+      (err) => (err && err.authRequired ? "auth" : "down")
+    );
+  }
+
+  // True when a failed write says nothing about the entry itself: no response,
+  // a server-side failure, rate limiting, or an auth wall. Such entries are
+  // kept (queued) and retried; any other status is a rejection of the entry.
+  function isRetryable(err) {
+    const status = err && err.status;
+    return !status || status >= 500 || [401, 403, 408, 429].includes(status);
+  }
 
   function must2xx(res) {
     if (!res.ok) {
@@ -39,8 +110,26 @@
     periodChart: null,
     lastSummary: null,
     selectedBucket: null,
+    // One server page of expenses, the offset it was fetched at, and the
+    // server-side total. `listLoaded` is false until real or saved data exists.
     listItems: [],
+    listOffset: 0,
+    listTotal: 0,
+    // Where the list ends, learned by paging, when the server total is unknown.
+    listEnd: null,
+    listLoaded: false,
     page: 1,
+    loadedPage: 1,
+    listFailed: false,
+    reportFailed: false,
+    listFetchedAt: null,
+    // An auth proxy in front of the app wants the user to sign in again.
+    authRequired: false,
+    // When the data on screen was fetched, per area, while the server cannot
+    // be reached; null once that area has been refreshed successfully.
+    stale: { list: null, report: null },
+    lastRefreshAt: 0,
+    today: null,
     categories: [],
     reportForm: "charts",
     catChartType: "doughnut",
@@ -52,6 +141,9 @@
   };
 
   const PAGE_SIZE = 10;
+
+  // Label shown next to every amount and in CSV exports.
+  const CURRENCY_CODE = "PHP";
 
   const DEFAULT_CATEGORIES = [
     "Food",
@@ -79,6 +171,14 @@
   });
   const fmt = (n) => currency.format(n ?? 0);
 
+  // Mirrors _capitalize in app/schemas.py: the first character is upper-cased
+  // only when that yields a single character ("ß" would become "SS").
+  function capitalizePart(part) {
+    const [first = "", ...rest] = Array.from(part);
+    const upper = first.toUpperCase();
+    return (Array.from(upper).length === 1 ? upper : first) + rest.join("").toLowerCase();
+  }
+
   function normalizeCategory(raw) {
     const cleaned = String(raw ?? "").trim().replace(/\s+/g, " ");
     if (!cleaned) return "";
@@ -87,7 +187,7 @@
       .map((word) =>
         word
           .split("-")
-          .map((part) => (part ? part[0].toUpperCase() + part.slice(1).toLowerCase() : ""))
+          .map(capitalizePart)
           .join("-")
       )
       .join(" ");
@@ -123,12 +223,27 @@
   // ---------- DOM helpers ----------
   const $ = (sel) => document.querySelector(sel);
 
+  let statusTimer = null;
   function setStatus(msg, kind = "") {
     const el = $("#form-status");
     if (!el) return;
+    // Each message gets its own full display time, even a repeated one.
+    clearTimeout(statusTimer);
     el.textContent = msg;
     el.className = "form-status" + (kind ? ` is-${kind}` : "");
-    if (msg) setTimeout(() => { if (el.textContent === msg) setStatus(""); }, 2500);
+    if (msg) statusTimer = setTimeout(() => setStatus(""), 2500);
+  }
+
+  // Transient message that stays visible whichever view or sheet is open.
+  let toastTimer = null;
+  function toast(msg, kind = "") {
+    const el = $("#toast");
+    if (!el) return;
+    clearTimeout(toastTimer);
+    el.textContent = msg;
+    el.className = "toast" + (kind ? ` is-${kind}` : "");
+    el.hidden = !msg;
+    if (msg) toastTimer = setTimeout(() => { el.hidden = true; }, kind === "error" ? 5000 : 2500);
   }
 
   function setReportStatus(msg, kind = "") {
@@ -139,9 +254,40 @@
     el.hidden = !msg;
   }
 
+  // ---------- offline storage: outbox + last-known snapshot ----------
+  // Unsent expenses wait in the outbox. The snapshot is a read-only copy of the
+  // last data fetched, shown when the server cannot be reached. Both live in
+  // localStorage; the service worker never caches /api/ responses.
   const OUTBOX_KEY = "spendit.outbox.v1";
+  const SNAPSHOT_KEY = "spendit.snapshot.v1";
+  // Written (with a timestamp) after this tab changes data on the server, so
+  // other open tabs get a `storage` event and refresh.
+  const CHANGED_KEY = "spendit.changed.v1";
+
+  function notifyOtherTabs() {
+    try {
+      localStorage.setItem(CHANGED_KEY, String(Date.now()));
+    } catch (_err) {
+      // Best effort: the other tab still catches up on its next refresh.
+    }
+  }
+  // Most recent trend buckets kept per period, to bound the snapshot's size.
+  const SNAPSHOT_MAX_BUCKETS = 120;
   let flushingOutbox = false;
+  // client_ids the most recent flush pass actually stored on the server.
+  let lastPassStored = new Set();
+  // The banner button is working on a click (probing, syncing, refreshing).
+  let bannerBusy = false;
   let outboxNotice = "";
+
+  // Idempotency key sent with every create, so a retry after a lost response
+  // (or a second sync attempt) can never store the same expense twice.
+  function newClientId() {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    // randomUUID needs a secure context; plain-HTTP LAN installs land here.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
 
   function readOutbox() {
     try {
@@ -154,12 +300,89 @@
   }
 
   function writeOutbox(items) {
+    const data = JSON.stringify(items);
     try {
-      localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+      localStorage.setItem(OUTBOX_KEY, data);
       return true;
-    } catch (err) {
-      console.warn("Could not persist offline outbox:", err);
-      return false;
+    } catch (_err) {
+      // Unsent entries matter more than the read-only snapshot: free it, retry.
+      try {
+        localStorage.removeItem(SNAPSHOT_KEY);
+        localStorage.setItem(OUTBOX_KEY, data);
+        return true;
+      } catch (err) {
+        console.warn("Could not persist offline outbox:", err);
+        return false;
+      }
+    }
+  }
+
+  function readSnapshot() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || "null");
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  // Each part (list, one summary per period) carries its own savedAt, so the
+  // "showing data saved …" notice is accurate for whatever is on screen.
+  function saveSnapshot(patch) {
+    const next = { ...(readSnapshot() || {}), ...patch };
+    try {
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(next));
+    } catch (_err) {
+      // Over quota: the snapshot is a convenience, so losing it is fine.
+    }
+  }
+
+  function saveSummarySnapshot(summary) {
+    const keep = new Set(
+      (summary.by_period || []).map((p) => p.period).sort().slice(-SNAPSHOT_MAX_BUCKETS)
+    );
+    const snap = readSnapshot();
+    saveSnapshot({
+      summaries: {
+        ...((snap && snap.summaries) || {}),
+        [summary.period]: {
+          savedAt: new Date().toISOString(),
+          period: summary.period,
+          by_period: (summary.by_period || []).filter((p) => keep.has(p.period)),
+          by_period_category: (summary.by_period_category || []).filter((r) =>
+            keep.has(r.period)
+          ),
+        },
+      },
+    });
+  }
+
+  // Rebuild a "current period" summary from the snapshot. The headline numbers
+  // are recomputed for today's bucket, so a copy saved yesterday is never
+  // presented as today's total.
+  function summaryFromSnapshot(period) {
+    const snap = readSnapshot();
+    const saved = snap && snap.summaries && snap.summaries[period];
+    if (!saved || !Array.isArray(saved.by_period_category)) return null;
+    const byCategory = categoriesForBucket(saved.by_period_category, currentBucketKey(period));
+    return {
+      summary: {
+        period,
+        by_period: saved.by_period || [],
+        by_period_category: saved.by_period_category,
+        by_category: byCategory,
+        grand_total: byCategory.reduce((acc, c) => acc + c.total, 0),
+      },
+      savedAt: saved.savedAt || null,
+    };
+  }
+
+  // Keep the periods that are not on screen fresh in the snapshot too, so the
+  // Daily / Monthly / Yearly toggle still works with no connection.
+  function warmSummarySnapshots() {
+    for (const period of ["daily", "monthly", "yearly"]) {
+      if (period === state.period && state.rangePreset === "current") continue;
+      API.summary(period).then(saveSummarySnapshot).catch(() => {});
     }
   }
 
@@ -168,22 +391,83 @@
     const localId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     items.unshift({ localId, payload, queuedAt: new Date().toISOString() });
     if (!writeOutbox(items)) return false;
+    // Ask the browser not to evict site storage while entries are unsent.
+    if (navigator.storage && typeof navigator.storage.persist === "function") {
+      navigator.storage.persist().catch(() => {});
+    }
     outboxNotice = "";
     state.page = 1;
-    syncOfflineBanner();
-    renderListPage();
-    syncCategorySuggestions();
+    outboxChanged();
     return true;
   }
 
   function removeOutboxItem(localId) {
     const next = readOutbox().filter((it) => it.localId !== localId);
-    if (!writeOutbox(next)) {
-      outboxNotice = "Could not update offline queue storage.";
+    // The previous notice was about the queue as it stood before this.
+    outboxNotice = writeOutbox(next) ? "" : "Could not update offline queue storage.";
+    outboxChanged();
+  }
+
+  // One timer retries whatever is still pending while the app stays open: a
+  // queue whose last pass was paused, or data that could not be loaded. It
+  // runs syncAndRefresh() after 30 s, doubling to 5 min for as long as the
+  // problem lasts; a timer that is already pending keeps its slot, so a burst
+  // of failures does not push the retry back. navigator.onLine plays no part:
+  // with no network the attempt simply fails at once.
+  const RETRY_MIN_MS = 30 * 1000;
+  const RETRY_MAX_MS = 5 * 60 * 1000;
+  let retryTimer = null;
+  let retryDelay = RETRY_MIN_MS;
+  let queueNeedsRetry = false;
+
+  // Something on screen is missing or out of date and a refresh could fix it.
+  function needsData() {
+    return Boolean(
+      state.stale.list || state.stale.report || state.listFailed || state.reportFailed
+    );
+  }
+
+  function updateRetryTimer() {
+    // Behind an auth wall only the user can fix things (the Sign in button);
+    // retrying would at best fail again and at worst re-open the browser's
+    // own credentials prompt every cycle.
+    if (state.authRequired || (!queueNeedsRetry && !needsData())) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      retryDelay = RETRY_MIN_MS;
+      return;
     }
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      syncAndRefresh();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+  }
+
+  function outboxChanged() {
     syncOfflineBanner();
     renderListPage();
+    // Queued entries shift which server rows belong on the page, so anything
+    // other than the first page needs a different slice from the server.
+    if (listWindow().serverOffset !== state.listOffset) refreshList();
     syncCategorySuggestions();
+  }
+
+  function formatSavedAt(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "earlier";
+    const sameDay = localIsoDate(d) === localIsoDate();
+    return d.toLocaleString(undefined, {
+      ...(sameDay ? {} : { month: "short", day: "numeric" }),
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+
+  function updateAppBadge(count) {
+    if (typeof navigator.setAppBadge !== "function") return;
+    (count > 0 ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
   }
 
   function syncOfflineBanner() {
@@ -193,47 +477,76 @@
     if (!banner || !text || !syncBtn) return;
 
     const queued = readOutbox().length;
-    const online = navigator.onLine !== false;
-    const suffix = outboxNotice ? ` ${outboxNotice}` : "";
-    if (!online) {
-      text.textContent = (queued
-        ? `Offline — ${queued} ${queued === 1 ? "entry" : "entries"} queued to sync.`
-        : "You are offline. New entries will sync when reconnected.") + suffix;
-      syncBtn.hidden = true;
-      banner.hidden = false;
-    } else if (queued > 0) {
-      text.textContent =
-        `${queued} queued ${queued === 1 ? "entry" : "entries"} waiting to sync.${suffix}`;
-      syncBtn.hidden = false;
-      syncBtn.disabled = flushingOutbox;
-      syncBtn.textContent = flushingOutbox ? "Syncing…" : "Sync now";
-      banner.hidden = false;
-    } else if (outboxNotice) {
-      text.textContent = outboxNotice;
-      syncBtn.hidden = true;
-      banner.hidden = false;
-    } else {
-      banner.hidden = true;
+    // navigator.onLine only words the message. It is false on a machine with
+    // no network even when the server is on localhost and answering, so
+    // nothing is said (or held back) unless a request actually failed or an
+    // entry is actually waiting.
+    const offline = navigator.onLine === false;
+    const stale = state.stale.list || state.stale.report;
+    const authNeeded = state.authRequired;
+    const unreachable = needsData();
+    const entries = queued === 1 ? "entry" : "entries";
+
+    const parts = [];
+    if (authNeeded) parts.push("Your sign-in has expired.");
+    else if (offline && (unreachable || queued)) parts.push("You are offline.");
+    else if (unreachable) parts.push("Can't reach the server.");
+    if (stale) parts.push(`Showing data saved ${formatSavedAt(stale)}.`);
+    if (queued) parts.push(`${queued} ${entries} ${offline ? "queued" : "waiting"} to sync.`);
+    else if (offline && unreachable && !authNeeded) {
+      parts.push("New entries will sync when reconnected.");
     }
+    if (outboxNotice) parts.push(outboxNotice);
+
+    text.textContent = parts.join(" ");
+    banner.hidden = parts.length === 0;
+    syncBtn.hidden = !(authNeeded || queued > 0 || unreachable);
+    syncBtn.disabled = flushingOutbox || bannerBusy;
+    if (flushingOutbox) syncBtn.textContent = "Syncing…";
+    else if (bannerBusy) syncBtn.textContent = "Checking…";
+    else if (authNeeded) syncBtn.textContent = "Sign in";
+    else syncBtn.textContent = queued > 0 ? "Sync now" : "Retry";
+    updateAppBadge(queued);
+    // Whatever just changed what the banner says (including an auth wall
+    // appearing or clearing on any request) may also change what is pending.
+    updateRetryTimer();
   }
 
+  // Sends queued entries and resolves to how many left the queue (stored, or
+  // dropped as invalid). Callers refresh the screen when that is non-zero;
+  // this function does not.
   async function runFlushPass() {
-    if (flushingOutbox || navigator.onLine === false) {
+    if (flushingOutbox) {
       syncOfflineBanner();
-      return;
+      return 0;
+    }
+    // A notice from the previous pass has been on screen since then.
+    outboxNotice = "";
+    // Entries queued by versions of the app that predate client_id get one
+    // now, and it is persisted before the first attempt so a retry reuses it.
+    const stored = readOutbox();
+    const unkeyed = stored.filter((it) => it && it.payload && !it.payload.client_id);
+    if (unkeyed.length) {
+      for (const it of unkeyed) it.payload.client_id = newClientId();
+      writeOutbox(stored);
     }
     // Snapshot oldest-first (FIFO) so SQLite id DESC preserves creation order.
     const toProcess = [...readOutbox()].reverse();
     if (!toProcess.length) {
+      queueNeedsRetry = false;
+      updateRetryTimer();
       syncOfflineBanner();
-      return;
+      return 0;
     }
 
     flushingOutbox = true;
-    outboxNotice = "";
+    lastPassStored = new Set();
     syncOfflineBanner();
     let synced = 0;
     let droppedInvalid = 0;
+    let rejected = 0;
+    let pausedOn = 0;
+    let paused = false;
 
     for (const item of toProcess) {
       // Skip items discarded by the user while an earlier POST was in flight.
@@ -242,57 +555,112 @@
         await API.create(item.payload);
         const next = readOutbox().filter((x) => x.localId !== item.localId);
         if (!writeOutbox(next)) {
-          outboxNotice = "Synced an entry, but storage update failed. Avoid reloading to prevent duplicates.";
+          // The entry stays queued, but its client_id makes the retry a no-op.
+          outboxNotice = "Synced an entry, but could not update the offline queue.";
           break;
         }
         synced += 1;
+        lastPassStored.add(item.payload.client_id);
       } catch (err) {
-        if (err && err.status === 422) {
+        if (err.status === 401 || err.status === 403) {
+          // One refused entry must not hold up the rest of the queue.
+          // An auth wall blocks every request; a proxy refusing this one body
+          // does not. Only a clean read proves it was just this entry.
+          if ((await probeServer()) !== "ok") {
+            paused = true;
+            break;
+          }
+          console.error("Queued expense refused:", err);
+          rejected += 1;
+          continue;
+        }
+        // Nothing is wrong with this entry: stop, and try the queue again later.
+        if (isRetryable(err)) {
+          paused = true;
+          pausedOn = err.status || 0;
+          break;
+        }
+        if (err.status === 422) {
+          // The server will never accept this payload; keeping it would only
+          // make every future sync fail the same way.
           console.warn("Dropped invalid queued expense:", err);
-          const next = readOutbox().filter((x) => x.localId !== item.localId);
-          writeOutbox(next);
+          writeOutbox(readOutbox().filter((x) => x.localId !== item.localId));
           droppedInvalid += 1;
           continue;
         }
-        if (
-          !err ||
-          !err.status ||
-          err.status >= 500 ||
-          err.status === 401 ||
-          err.status === 403
-        ) {
-          break;
-        }
-        console.error("Failed syncing queued expense:", err);
-        outboxNotice = "Some queued entries could not sync yet.";
-        break;
+        // Any other 4xx is specific to this entry (e.g. 413 from a proxy).
+        // Leave it for the user to discard, but let the rest of the queue through.
+        console.error("Queued expense rejected:", err);
+        rejected += 1;
       }
     }
 
+    const notices = [];
     if (droppedInvalid > 0) {
-      outboxNotice = `Dropped ${droppedInvalid} invalid queued ${
-        droppedInvalid === 1 ? "entry" : "entries"
-      }.`;
+      notices.push(
+        `Dropped ${droppedInvalid} invalid queued ${droppedInvalid === 1 ? "entry" : "entries"}.`
+      );
+    }
+    if (rejected > 0) {
+      notices.push(
+        `The server rejected ${rejected} queued ${rejected === 1 ? "entry" : "entries"}; ` +
+          "discard or retry."
+      );
+    }
+    if (notices.length) {
+      outboxNotice = notices.join(" ");
+      toast(outboxNotice, "error");
+    } else if (pausedOn) {
+      // Reads may still work when writes fail, so say why nothing was sent.
+      outboxNotice = `Sync paused: the server answered ${pausedOn}. It will retry.`;
     }
 
     flushingOutbox = false;
+    // A paused pass is retried on the timer, and so is anything queued while
+    // this pass was running (it was not part of the snapshot). Entries the
+    // server refused would be refused again, and are left for the user.
+    const inThisPass = new Set(toProcess.map((x) => x.localId));
+    queueNeedsRetry = paused || readOutbox().some((x) => !inThisPass.has(x.localId));
+    updateRetryTimer();
+    // Sent entries are server rows now; keeping the combined total unchanged
+    // stops listWindow() from clamping the page before the refresh lands.
+    state.listTotal += synced;
     syncOfflineBanner();
-    if (synced > 0) {
-      await refreshAll();
-    } else {
-      renderListPage();
+    renderListPage();
+    return synced + droppedInvalid;
+  }
+
+  // One tab flushes at a time; resolves to what runFlushPass() resolves to.
+  // Never rejects: callers refresh the screen afterwards, and that must not
+  // depend on the queue. (Browsers that block site storage refuse Web Locks
+  // with a SecurityError; there is no queue to protect in that case.)
+  async function flushOutbox() {
+    try {
+      if (navigator.locks && typeof navigator.locks.request === "function") {
+        return await navigator.locks.request("spendit-outbox", { ifAvailable: true }, (lock) => {
+          if (lock) return runFlushPass();
+          // Held by this tab's own pass: that pass arranges its own retry.
+          if (flushingOutbox) return 0;
+          // Another tab is sending. It may be closed before it finishes, so
+          // this tab keeps a retry of its own pending while entries remain.
+          queueNeedsRetry = readOutbox().length > 0;
+          updateRetryTimer();
+          return 0;
+        });
+      }
+      return await runFlushPass();
+    } catch (err) {
+      console.warn("Could not flush the offline queue:", err);
+      flushingOutbox = false;
+      return 0;
     }
   }
 
-  async function flushOutbox() {
-    if (navigator.locks && typeof navigator.locks.request === "function") {
-      await navigator.locks.request("spendit-outbox", { ifAvailable: true }, async (lock) => {
-        if (!lock) return;
-        await runFlushPass();
-      });
-      return;
-    }
-    await runFlushPass();
+  // Send what is queued, then load fresh data once (which includes whatever
+  // was just sent).
+  async function syncAndRefresh() {
+    await flushOutbox();
+    await refreshAll();
   }
 
   // ---------- category suggestions ----------
@@ -329,18 +697,25 @@
     }
   }
 
-  function syncCategorySuggestions() {
+  // Rebuilds the suggestion chips. The chips are replaced, so whichever one
+  // has focus is focused again afterwards. `focusChip` names the chip that is
+  // about to receive focus when the caller knows it (see the blur handler).
+  function syncCategorySuggestions(focusChip = null) {
     const input = $("#category");
     const box = $("#category-suggestions");
     const hint = $("#category-hint");
     if (!input || !box || !hint) return;
 
-    const activeChipName =
+    const wantsChipFocus = typeof focusChip === "string";
+    let activeChipName = wantsChipFocus ? focusChip : null;
+    if (
+      !wantsChipFocus &&
       document.activeElement &&
       box.contains(document.activeElement) &&
       document.activeElement.dataset.catName
-        ? document.activeElement.dataset.catName
-        : null;
+    ) {
+      activeChipName = document.activeElement.dataset.catName;
+    }
 
     const pool = buildCategoryPool();
     updateCategoryDatalist(pool);
@@ -403,6 +778,9 @@
       });
       box.appendChild(btn);
     }
+    // The chip focus was heading for may be gone after the rebuild; the first
+    // chip keeps keyboard focus inside the form instead of dropping it.
+    if (!focusTarget && wantsChipFocus) focusTarget = box.querySelector("button");
     if (focusTarget) focusTarget.focus();
 
     if (!queryKey) {
@@ -423,18 +801,31 @@
   function initCategoryInput() {
     const input = $("#category");
     if (!input) return;
-    input.addEventListener("input", syncCategorySuggestions);
-    input.addEventListener("blur", () => {
+    const box = $("#category-suggestions");
+    input.addEventListener("input", () => syncCategorySuggestions());
+    input.addEventListener("blur", (e) => {
       const normalized = normalizeCategory(input.value);
       if (input.value !== normalized) input.value = normalized;
-      syncCategorySuggestions();
+      // Tabbing forward lands on a chip, and the rebuild below replaces that
+      // chip while focus is on its way to it. Say which one, so focus follows.
+      const next = e.relatedTarget;
+      const toChip = next && box && box.contains(next) ? next.dataset.catName || "" : null;
+      syncCategorySuggestions(toChip);
     });
     syncCategorySuggestions();
   }
 
   async function refreshCategories() {
-    const cats = await API.categories();
-    state.categories = Array.isArray(cats) ? cats : [];
+    try {
+      const cats = await API.categories();
+      state.categories = Array.isArray(cats) ? cats : [];
+      saveSnapshot({ categories: state.categories });
+    } catch (err) {
+      const snap = readSnapshot();
+      if (!state.categories.length && snap && Array.isArray(snap.categories)) {
+        state.categories = snap.categories;
+      }
+    }
     syncCategorySuggestions();
   }
 
@@ -456,6 +847,9 @@
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext("2d");
+          // JPEG has no alpha; without this, transparent areas come out black.
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
           try {
             resolve(canvas.toDataURL("image/jpeg", quality));
@@ -476,7 +870,14 @@
     el.className = "photo-status" + (kind ? ` is-${kind}` : "");
   }
 
+  // Bumped whenever the selection changes, so a resize that finishes late
+  // cannot attach its result to a form that has since been cleared or reused.
+  let photoJob = 0;
+  let photoBusy = false;
+
   function clearPhoto() {
+    photoJob += 1;
+    photoBusy = false;
     pendingPhoto = null;
     const input = $("#photo-input");
     if (input) input.value = "";
@@ -492,7 +893,10 @@
     const preview = $("#photo-preview");
     const previewImg = $("#photo-preview-img");
     const clearBtn = $("#photo-clear");
-    if (!input || !preview || !previewImg || !clearBtn) return;
+    const pickBtn = $("#photo-btn");
+    if (!input || !preview || !previewImg || !clearBtn || !pickBtn) return;
+
+    pickBtn.addEventListener("click", () => input.click());
 
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
@@ -502,15 +906,20 @@
         input.value = "";
         return;
       }
+      const job = ++photoJob;
+      photoBusy = true;
       try {
         setPhotoStatus("Resizing…");
         const dataUrl = await resizeImageFile(file);
+        if (job !== photoJob) return;
+        photoBusy = false;
         pendingPhoto = dataUrl;
         previewImg.src = dataUrl;
         preview.hidden = false;
         const approxKb = Math.round((dataUrl.length * 0.75) / 1024);
         setPhotoStatus(`Attached (~${approxKb} KB)`);
       } catch (err) {
+        if (job !== photoJob) return;
         console.error(err);
         clearPhoto();
         setPhotoStatus("Could not process image.", "error");
@@ -520,28 +929,54 @@
     clearBtn.addEventListener("click", clearPhoto);
   }
 
-  function initForm() {
+  // An installed app can stay open across midnight, so "today" is re-read
+  // whenever the form is shown rather than fixed at startup.
+  function syncFormDate() {
     const today = localIsoDate();
-    $("#spent_at").value = today;
-    $("#spent_at").max = today;
+    const el = $("#spent_at");
+    el.max = today;
+    if (!el.value) el.value = today;
+  }
 
+  function initForm() {
+    syncFormDate();
     initCategoryInput();
     initPhotoInput();
 
+    const saveBtn = $("#save-btn");
+    let saving = false;
+    // The last attempted entry while it is still in the form (see below).
+    let heldAttempt = null;
+
     $("#expense-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (saving) return;
+      if (photoBusy) {
+        // Saving now would silently drop the photo that is still resizing.
+        setStatus("Still preparing the photo — try again in a moment.", "error");
+        return;
+      }
       const form = e.currentTarget;
       const categoryEl = $("#category");
       const normalizedCat = normalizeCategory(categoryEl.value);
       categoryEl.value = normalizedCat;
 
-      const payload = {
+      const entry = {
         amount: parseFloat($("#amount").value),
         category: normalizedCat,
         note: $("#note").value.trim() || null,
         photo: pendingPhoto || null,
         spent_at: $("#spent_at").value || null,
       };
+      // Pressing Save again on an entry that is still in the form (an earlier
+      // attempt could be neither confirmed nor queued) re-sends the same
+      // client_id, so the server cannot store it twice. Edited contents are a
+      // different entry and get a new key.
+      const fingerprint = JSON.stringify(entry);
+      if (!heldAttempt || heldAttempt.fingerprint !== fingerprint) {
+        heldAttempt = { fingerprint, clientId: newClientId() };
+      }
+      const payload = { ...entry, client_id: heldAttempt.clientId };
 
       if (!payload.category) {
         setStatus("Please enter or pick a category.", "error");
@@ -556,41 +991,91 @@
       }
 
       const finishSaved = (msg) => {
+        heldAttempt = null;
         form.reset();
-        $("#spent_at").value = localIsoDate();
+        syncFormDate();
         clearPhoto();
         syncCategorySuggestions();
-        setStatus(msg, "success");
         closeSheet();
+        toast(msg, "success");
       };
 
+      // The form keeps the entry; if the sheet was closed while the request
+      // was in flight, its inline status is hidden, so say it with a toast too.
+      const reportSaveProblem = (msg) => {
+        setStatus(msg, "error");
+        if ($("#add-sheet").hidden) toast(`${msg} The entry is still in the form.`, "error");
+        else saveBtn.focus();
+      };
+
+      // Queues the entry; false when it could not be stored on the device.
       const tryQueueOffline = () => {
-        if (enqueueExpense(payload)) {
-          finishSaved("Saved offline — queued to sync.");
-        } else {
-          setStatus(
-            "Could not save offline (storage full). Remove photo or retry online.",
-            "error"
+        if (!enqueueExpense(payload)) {
+          reportSaveProblem(
+            "Could not save offline (storage full). Remove photo or retry online."
           );
+          return false;
         }
+        finishSaved(
+          navigator.onLine === false
+            ? "Saved offline — will sync when reconnected."
+            : "Saved on this device — will sync when the server responds."
+        );
+        return true;
       };
 
-      if (navigator.onLine === false) {
-        tryQueueOffline();
-        return;
-      }
-
+      // The request is attempted even when the browser reports no network:
+      // that report is wrong whenever the server is on this machine, and a
+      // request that cannot go out fails at once and is queued just the same.
+      // Block a second tap while the request is in flight.
+      // The fields are frozen too: an edit made now would be thrown away
+      // when the form is reset after the save.
+      saving = true;
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving…";
+      form.inert = true;
+      // Freezing the form drops focus from the Save button. Park it on the
+      // dialog itself: on the Close button, a second Enter would close the sheet.
+      if (!$("#add-sheet").hidden) $("#add-sheet .sheet").focus();
+      let failure = null;
       try {
         await API.create(payload);
-        finishSaved("Saved.");
-        await refreshAll();
       } catch (err) {
-        if (!err || !err.status) {
-          tryQueueOffline();
-          return;
+        failure = err || new Error("Request failed");
+      } finally {
+        saving = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Save";
+        form.inert = false;
+      }
+
+      if (!failure) {
+        // Show the new entry (newest first), and since the server is clearly
+        // answering, send anything still waiting in the queue as well.
+        state.page = 1;
+        notifyOtherTabs();
+        finishSaved("Saved.");
+        await syncAndRefresh();
+      } else if (isRetryable(failure)) {
+        // No usable answer (no response, 5xx, auth wall): the server may or
+        // may not have stored it. Queue it with the same client_id so the
+        // retry cannot create a duplicate.
+        if (tryQueueOffline()) {
+          // Try once more straight away: it is safe (same client_id), it
+          // settles an entry the server did store, and for a 401/403 the pass
+          // works out whether that was an auth wall or a refusal of this one
+          // entry. If it fails again the retry timer takes over.
+          flushOutbox().then((changed) => {
+            if (!changed) return;
+            // Only if this very entry was stored; a pass can also change the
+            // queue by sending other entries or dropping this one as invalid.
+            if (lastPassStored.has(payload.client_id)) toast("Saved.", "success");
+            refreshAll();
+          });
         }
-        console.error(err);
-        setStatus("Could not save. Try again.", "error");
+      } else {
+        console.error(failure);
+        reportSaveProblem("Could not save. Try again.");
       }
     });
   }
@@ -626,16 +1111,74 @@
     $("#nav-reports").addEventListener("click", () => showView("reports"));
   }
 
+  // Keep Tab inside an open modal so focus cannot wander behind the backdrop.
+  function trapFocus(e, container) {
+    const focusable = [
+      ...container.querySelectorAll("button, input, select, textarea, a[href], [tabindex]"),
+    ].filter(
+      (el) =>
+        !el.disabled && el.tabIndex >= 0 && el.offsetParent !== null && !el.closest("[inert]")
+    );
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (!container.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    } else if (active === container) {
+      // Focus is parked on the dialog itself: step into it, in either direction.
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function restoreFocus(el) {
+    if (el && document.contains(el) && typeof el.focus === "function") el.focus();
+  }
+
+  let sheetOpener = null;
+
   function openSheet() {
+    if (!$("#add-sheet").hidden) return;
+    sheetOpener = document.activeElement;
     $("#add-sheet").hidden = false;
     setStatus("");
+    syncFormDate();
     syncCategorySuggestions();
-    const amount = $("#amount");
-    if (amount) amount.focus();
+    // The form is frozen while a save is in flight; keep focus in the dialog.
+    if ($("#expense-form").inert) $("#add-sheet .sheet").focus();
+    else $("#amount").focus();
   }
 
   function closeSheet() {
+    if ($("#add-sheet").hidden) return;
     $("#add-sheet").hidden = true;
+    restoreFocus(sheetOpener);
+    sheetOpener = null;
+  }
+
+  let lightboxOpener = null;
+
+  function openLightbox(src) {
+    lightboxOpener = document.activeElement;
+    $("#lightbox-img").src = src;
+    $("#photo-lightbox").hidden = false;
+    $("#lightbox-close").focus();
+  }
+
+  function closeLightbox() {
+    if ($("#photo-lightbox").hidden) return;
+    $("#photo-lightbox").hidden = true;
+    $("#lightbox-img").removeAttribute("src");
+    restoreFocus(lightboxOpener);
+    lightboxOpener = null;
   }
 
   function initSheet() {
@@ -644,8 +1187,17 @@
     $("#add-sheet").addEventListener("click", (e) => {
       if (e.target === e.currentTarget) closeSheet();
     });
+    $("#photo-lightbox").addEventListener("click", closeLightbox);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("#add-sheet").hidden) closeSheet();
+      const lightboxOpen = !$("#photo-lightbox").hidden;
+      const sheetOpen = !$("#add-sheet").hidden;
+      if (e.key === "Escape") {
+        if (lightboxOpen) closeLightbox();
+        else if (sheetOpen) closeSheet();
+      } else if (e.key === "Tab") {
+        if (lightboxOpen) trapFocus(e, $("#photo-lightbox"));
+        else if (sheetOpen) trapFocus(e, $("#add-sheet .sheet"));
+      }
     });
   }
 
@@ -694,9 +1246,11 @@
     };
   }
 
+  // Title of the trend card. Like every label on the report it follows the
+  // data on screen, not a period chip whose request is still pending.
   function applyPeriodLabels() {
-    const labels = periodLabels()[state.period];
-    $("#period-title").textContent = labels.period;
+    const shown = (state.lastSummary && state.lastSummary.period) || state.period;
+    $("#period-title").textContent = periodLabels()[shown].period;
   }
 
   function currentBucketKey(period) {
@@ -740,13 +1294,24 @@
     return bucket;
   }
 
+  // Label for the range of the data on screen. Everything that describes the
+  // rendered report reads lastCommittedScope (what that data was fetched for),
+  // never the controls in `state`, which may hold a selection whose request
+  // is still pending or has just failed.
+  // True when the report on screen is limited to a date range, in which case
+  // the server filtered the trend too and "no rows" says nothing about history.
+  function shownRangeIsFiltered() {
+    return !["current", "all"].includes(lastCommittedScope.rangePreset);
+  }
+
   function rangeLabel() {
-    if (state.rangePreset === "7d") return "Last 7 days";
-    if (state.rangePreset === "30d") return "Last 30 days";
-    if (state.rangePreset === "all") return "All time";
-    if (state.rangePreset === "custom") {
-      const s = state.rangeStart ? shortDateLabel(state.rangeStart) : "Start";
-      const e = state.rangeEnd ? shortDateLabel(state.rangeEnd) : "Today";
+    const shown = lastCommittedScope;
+    if (shown.rangePreset === "7d") return "Last 7 days";
+    if (shown.rangePreset === "30d") return "Last 30 days";
+    if (shown.rangePreset === "all") return "All time";
+    if (shown.rangePreset === "custom") {
+      const s = shown.rangeStart ? shortDateLabel(shown.rangeStart) : "Start";
+      const e = shown.rangeEnd ? shortDateLabel(shown.rangeEnd) : "Today";
       return `${s} – ${e}`;
     }
     return null;
@@ -780,7 +1345,6 @@
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
-    applyPeriodLabels();
     return refreshReport();
   }
 
@@ -849,16 +1413,9 @@
       pill.addEventListener("click", async () => {
         const preset = pill.dataset.rangePreset;
         state.rangePreset = preset;
-        if (preset === "7d") {
-          state.rangeStart = shiftDays(-6);
-          state.rangeEnd = localIsoDate();
-        } else if (preset === "30d") {
-          state.rangeStart = shiftDays(-29);
-          state.rangeEnd = localIsoDate();
-        } else {
-          state.rangeStart = null;
-          state.rangeEnd = null;
-        }
+        // Rolling presets get their dates in refreshReport().
+        state.rangeStart = null;
+        state.rangeEnd = null;
         syncRangeUi();
         await refreshReport();
       });
@@ -909,31 +1466,160 @@
     return `${day} ${dd} ${mon} ${yy}`;
   }
 
+  // Which slice of the combined list (queued entries first, then server rows)
+  // a page shows, given the number of rows on the server. Pure: it reads the
+  // outbox but changes nothing. `page` is the requested page clamped to the
+  // pages that exist.
+  function computeListWindow(requestedPage, serverTotal) {
+    const queued = readOutbox();
+    const total = queued.length + serverTotal;
+    const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const page = Math.min(Math.max(1, requestedPage), pageCount);
+    const startIdx = (page - 1) * PAGE_SIZE;
+    const pageQueued = queued.slice(startIdx, startIdx + PAGE_SIZE);
+    return {
+      page,
+      total,
+      pageCount,
+      pageQueued,
+      serverOffset: Math.max(0, startIdx - queued.length),
+      serverCount: PAGE_SIZE - pageQueued.length,
+    };
+  }
+
+  // The window for what is in `state` now; also clamps state.page to it.
+  function listWindow() {
+    const win = computeListWindow(state.page, state.listTotal);
+    state.page = win.page;
+    return win;
+  }
+
+  function useSavedList() {
+    const snap = readSnapshot();
+    if (!snap || !snap.list || !Array.isArray(snap.list.items)) return false;
+    state.listItems = snap.list.items;
+    state.listOffset = 0;
+    state.listTotal = Number(snap.list.total) || snap.list.items.length;
+    state.listLoaded = true;
+    state.listFetchedAt = snap.list.savedAt || null;
+    return true;
+  }
+
+  // The server-side total for a fetched page, as { total, end }. Normally
+  // that is the header value. Without it, a short page marks the end of the
+  // list (`end`); until the end is known, a full page claims one more row so
+  // "Next" stays available.
+  function resolveListTotal(page, offset, knownEnd) {
+    if (Number.isFinite(page.total)) return { total: page.total, end: knownEnd };
+    const seen = offset + page.items.length;
+    if (page.items.length < PAGE_SIZE) return { total: seen, end: seen };
+    return { total: knownEnd !== null && knownEnd >= seen ? knownEnd : seen + 1, end: knownEnd };
+  }
+
+  let listRequestSeq = 0;
+
+  // Fetches the page in state.page. Everything is worked out in locals and
+  // written to `state` only once the rows have arrived, so a failure part-way
+  // leaves the list exactly as it was. state.page is re-read on every step:
+  // it may change while a fetch is pending (a new entry jumps to page 1).
   async function refreshList() {
+    const seq = ++listRequestSeq;
     try {
-      const items = await API.list("?limit=1000");
-      state.listItems = items;
+      let known = { total: state.listTotal, end: state.listEnd };
+      let win = computeListWindow(state.page, known.total);
+      let page = await API.list(PAGE_SIZE, win.serverOffset);
+      if (seq !== listRequestSeq) return;
+      known = resolveListTotal(page, win.serverOffset, known.end);
+      // Rows may have gone since the last fetch, leaving the requested page
+      // past the end; fetch the page that exists instead. Repeated because,
+      // without a server total, each empty page only moves the known end back
+      // by one page.
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const wanted = computeListWindow(state.page, known.total);
+        if (wanted.serverOffset === win.serverOffset) {
+          win = wanted;
+          break;
+        }
+        win = wanted;
+        page = await API.list(PAGE_SIZE, win.serverOffset);
+        if (seq !== listRequestSeq) return;
+        known = resolveListTotal(page, win.serverOffset, known.end);
+      }
+      state.listTotal = known.total;
+      state.listEnd = known.end;
+      state.page = win.page;
+      state.listItems = page.items;
+      state.listOffset = win.serverOffset;
+      state.listLoaded = true;
+      state.listFailed = false;
+      state.loadedPage = state.page;
+      state.listFetchedAt = new Date().toISOString();
+      state.stale.list = null;
+      if (win.serverOffset === 0) {
+        // Photos stay out of the snapshot: they would eat the storage quota
+        // that queued entries need.
+        saveSnapshot({
+          list: {
+            savedAt: state.listFetchedAt,
+            items: page.items.map(({ photo, ...rest }) => rest),
+            total: known.total,
+          },
+        });
+      }
     } catch (err) {
+      if (seq !== listRequestSeq) return;
       console.error(err);
+      const win = listWindow();
+      const skip = win.serverOffset - state.listOffset;
+      // Some of this page's rows are in memory, or the page is all queued entries.
+      const showable =
+        state.listLoaded &&
+        (win.serverCount === 0 ||
+          (skip < state.listItems.length && skip + win.serverCount > 0));
+      if (showable) {
+        // Show what we have; it is just not fresh (and possibly not complete).
+        state.loadedPage = state.page;
+      } else if (win.serverOffset === 0 && useSavedList()) {
+        // First page restored from the snapshot.
+        state.loadedPage = state.page;
+      } else if (state.listLoaded) {
+        // Nothing to show for the requested page; stay on the loaded one.
+        state.page = state.loadedPage;
+        toast("Can't load more entries right now.", "error");
+      } else {
+        state.listFailed = true;
+      }
+      if (state.listLoaded) state.stale.list = state.listFetchedAt || new Date().toISOString();
     }
-    const combinedLen = readOutbox().length + state.listItems.length;
-    const pageCount = Math.max(1, Math.ceil(combinedLen / PAGE_SIZE));
-    if (state.page > pageCount) state.page = pageCount;
-    if (state.page < 1) state.page = 1;
     renderListPage();
+    syncOfflineBanner();
+    updateRetryTimer();
   }
 
   function renderListPage() {
-    const queued = readOutbox().map((q) => ({ ...q.payload, _localId: q.localId, _queued: true }));
-    const items = [...queued, ...state.listItems];
+    const win = listWindow();
+    const queued = win.pageQueued.map((q) => ({
+      ...q.payload,
+      _localId: q.localId,
+      _queued: true,
+    }));
+    // Only the in-memory server rows that belong on this page.
+    const skip = win.serverOffset - state.listOffset;
+    const server = state.listItems.slice(
+      Math.max(0, skip),
+      Math.max(0, skip + win.serverCount)
+    );
+    const pageItems = [...queued, ...server];
+
     const list = $("#expense-list");
     list.innerHTML = "";
-    $("#empty-state").hidden = items.length > 0;
-
-    const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
-    if (state.page > pageCount) state.page = pageCount;
-    const startIdx = (state.page - 1) * PAGE_SIZE;
-    const pageItems = items.slice(startIdx, startIdx + PAGE_SIZE);
+    $("#empty-state").hidden = !(state.listLoaded && win.total === 0);
+    const listStatus = $("#list-status");
+    const failed = state.listFailed && !state.listLoaded;
+    listStatus.hidden = !failed;
+    listStatus.textContent = failed
+      ? "Could not load your entries. Check the connection and try again."
+      : "";
 
     for (const it of pageItems) {
       const card = document.createElement("div");
@@ -944,12 +1630,12 @@
         <p class="account-card__sub"></p>
         <p class="account-card__note" hidden></p>
         <div class="account-card__photo" hidden>
-          <a target="_blank" rel="noopener noreferrer">
+          <button class="account-card__photo-btn" type="button" aria-label="View attached photo">
             <img alt="Attached photo" />
-          </a>
+          </button>
         </div>
         <div class="account-card__amount">
-          <span class="account-card__cur">PHP</span><span class="account-card__value"></span>
+          <span class="account-card__cur"></span><span class="account-card__value"></span>
           <span class="account-card__label">Amount spent</span>
         </div>
       `;
@@ -963,6 +1649,7 @@
       card.querySelector(".account-card__name").textContent = it.category;
       const subEl = card.querySelector(".account-card__sub");
       subEl.textContent = formatReceiptDate(it.spent_at || localIsoDate());
+      card.querySelector(".account-card__cur").textContent = CURRENCY_CODE;
       card.querySelector(".account-card__value").textContent = fmt(it.amount);
 
       if (it._queued) {
@@ -980,32 +1667,41 @@
 
       const photoWrap = card.querySelector(".account-card__photo");
       if (typeof it.photo === "string" && /^data:image\/(?!svg\+xml)/i.test(it.photo)) {
-        const link = photoWrap.querySelector("a");
-        const img = photoWrap.querySelector("img");
-        link.href = it.photo;
-        img.src = it.photo;
+        photoWrap.querySelector("img").src = it.photo;
+        // Opened in-app: browsers block navigating a tab to a data: URL.
+        photoWrap
+          .querySelector("button")
+          .addEventListener("click", () => openLightbox(it.photo));
         photoWrap.hidden = false;
       }
 
       voidBtn.addEventListener("click", async () => {
         if (it._queued) {
-          removeOutboxItem(it._localId);
+          // This is the only copy of an unsent entry, so ask first.
+          if (confirm("Discard this unsent entry?")) removeOutboxItem(it._localId);
           return;
         }
         if (!confirm("Delete this entry?")) return;
         try {
           await API.remove(it.id);
+          notifyOtherTabs();
+          toast("Entry deleted.", "success");
           await refreshAll();
         } catch (err) {
           console.error(err);
-          setStatus("Delete failed.", "error");
+          syncOfflineBanner();
+          let why = "Could not delete. Check the connection and try again.";
+          if (state.authRequired) why = "Sign in again to delete entries.";
+          else if (err && err.status) why = "The server could not delete that entry. Try again.";
+          else if (navigator.onLine === false) why = "You're offline. Reconnect to delete entries.";
+          toast(why, "error");
         }
       });
 
       list.appendChild(card);
     }
 
-    renderPagination(pageCount);
+    renderPagination(win.pageCount);
   }
 
   function renderPagination(pageCount) {
@@ -1018,28 +1714,17 @@
   }
 
   function initPagination() {
+    const go = (delta) => {
+      const target = state.page + delta;
+      if (target < 1 || target > listWindow().pageCount) return;
+      state.page = target;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      refreshList();
+    };
     const prev = $("#page-prev");
     const next = $("#page-next");
-    if (prev) {
-      prev.addEventListener("click", () => {
-        if (state.page > 1) {
-          state.page -= 1;
-          renderListPage();
-          window.scrollTo({ top: 0, behavior: "smooth" });
-        }
-      });
-    }
-    if (next) {
-      next.addEventListener("click", () => {
-        const combinedLen = readOutbox().length + state.listItems.length;
-        const pageCount = Math.max(1, Math.ceil(combinedLen / PAGE_SIZE));
-        if (state.page < pageCount) {
-          state.page += 1;
-          renderListPage();
-          window.scrollTo({ top: 0, behavior: "smooth" });
-        }
-      });
-    }
+    if (prev) prev.addEventListener("click", () => go(-1));
+    if (next) next.addEventListener("click", () => go(1));
   }
 
   // ---------- reports aggregation & color map ----------
@@ -1102,7 +1787,7 @@
       };
     }
 
-    if (state.rangePreset === "all") {
+    if (lastCommittedScope.rangePreset === "all") {
       const categories = aggregatePeriodCategoryRows(summary.by_period_category);
       const total = categories.reduce((acc, c) => acc + c.total, 0);
       return {
@@ -1174,22 +1859,22 @@
 
       const hasHistory = (summary.by_period || []).length > 0;
       const activePeriod = summary.period || state.period;
-      if (!hasHistory) {
+      if (!hasHistory && !shownRangeIsFiltered()) {
         emptyMsg.textContent = "No expenses logged yet.";
         emptyBtn.textContent = "Add spending";
         emptyBtn.hidden = false;
         emptyBtn.onclick = openSheet;
-      } else if (state.rangePreset === "current" && activePeriod === "daily") {
+      } else if (lastCommittedScope.rangePreset === "current" && activePeriod === "daily") {
         emptyMsg.textContent = "No spending recorded today yet.";
         emptyBtn.textContent = "Switch to Monthly";
         emptyBtn.hidden = false;
         emptyBtn.onclick = () => setPeriod("monthly");
-      } else if (state.rangePreset === "current" && activePeriod === "monthly") {
+      } else if (lastCommittedScope.rangePreset === "current" && activePeriod === "monthly") {
         emptyMsg.textContent = "No spending recorded this month yet.";
         emptyBtn.textContent = "Switch to Yearly";
         emptyBtn.hidden = false;
         emptyBtn.onclick = () => setPeriod("yearly");
-      } else if (state.rangePreset !== "all") {
+      } else if (lastCommittedScope.rangePreset !== "all") {
         emptyMsg.textContent = "No spending recorded in this period.";
         emptyBtn.textContent = "View All time";
         emptyBtn.hidden = false;
@@ -1396,6 +2081,9 @@
       }
       stage.hidden = true;
       empty.hidden = false;
+      $("#period-empty-msg").textContent = shownRangeIsFiltered()
+        ? "No spending recorded in this range."
+        : "Add expenses to see your spending trend over time.";
       return;
     }
 
@@ -1614,7 +2302,9 @@
       tr.className = "report-table__empty";
       const td = document.createElement("td");
       td.colSpan = 5;
-      td.textContent = "No period history yet.";
+      td.textContent = shownRangeIsFiltered()
+        ? "No spending recorded in this range."
+        : "No period history yet.";
       tr.appendChild(td);
       perBody.appendChild(tr);
       return;
@@ -1702,7 +2392,7 @@
     const scope = resolveActiveScope(r);
     const total = scope.total;
     const lines = [
-      ["Section", "Item", "Top Category", "Entries", "Share", "Total (PHP)"].join(","),
+      ["Section", "Item", "Top Category", "Entries", "Share", `Total (${CURRENCY_CODE})`].join(","),
     ];
     for (const c of scope.categories) {
       lines.push(
@@ -1730,7 +2420,8 @@
         ].join(",")
       );
     }
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    // The BOM makes Excel read the file as UTF-8 (category names can be any script).
+    const blob = new Blob(["\ufeff", lines.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1807,7 +2498,53 @@
     applyPeriodLabels();
   }
 
+  function sameScope(a, b) {
+    return (
+      a.period === b.period &&
+      a.rangePreset === b.rangePreset &&
+      a.rangeStart === b.rangeStart &&
+      a.rangeEnd === b.rangeEnd
+    );
+  }
+
+  // What the report last rendered: scope, date and data. Refreshes also run in
+  // the background (retry timer, resume), and those must not disturb what the
+  // user is looking at when nothing has changed.
+  let lastCommitKey = "";
+
+  function commitSummary(summary, scope) {
+    const sameAsBefore = Boolean(state.lastSummary) && sameScope(scope, lastCommittedScope);
+    const key = JSON.stringify([scope, localIsoDate(), summary]);
+    lastCommittedScope = scope;
+    state.lastSummary = summary;
+    // Identical to what is on screen: leave the charts and any drill-in alone.
+    if (sameAsBefore && key === lastCommitKey) return;
+    lastCommitKey = key;
+    // A drill-in survives new data for the same scope while its bucket exists.
+    const bucketStillThere =
+      sameAsBefore && (summary.by_period || []).some((p) => p.period === state.selectedBucket);
+    if (!bucketStillThere) state.selectedBucket = null;
+    applyPeriodLabels();
+    renderFromState();
+    renderPeriodChart(summary);
+  }
+
+  // "Last 7 days" / "Last 30 days" end today, whenever the request is made.
+  function applyRollingPreset() {
+    const days = { "7d": 7, "30d": 30 }[state.rangePreset];
+    if (!days) return;
+    const start = shiftDays(1 - days);
+    const end = localIsoDate();
+    if (state.rangeStart === start && state.rangeEnd === end) return;
+    state.rangeStart = start;
+    state.rangeEnd = end;
+    // Only when the dates moved: rewriting the inputs on every background
+    // refresh would wipe a date the user is part-way through typing.
+    syncRangeUi();
+  }
+
   async function refreshReport() {
+    applyRollingPreset();
     const seq = ++reportRequestSeq;
     const requested = {
       period: state.period,
@@ -1818,28 +2555,45 @@
     try {
       const r = await API.summary(requested.period, requested.rangeStart, requested.rangeEnd);
       if (seq !== reportRequestSeq) return;
-      lastCommittedScope = requested;
-      state.lastSummary = r;
-      state.selectedBucket = null;
+      state.stale.report = null;
+      state.reportFailed = false;
       setReportStatus("");
-      applyPeriodLabels();
-      renderFromState();
-      renderPeriodChart(r);
+      commitSummary(r, requested);
+      // Only the default scope is saved: its trend spans the whole dataset,
+      // which is what rebuilding any "current period" offline needs.
+      if (requested.rangePreset === "current") saveSummarySnapshot(r);
     } catch (err) {
       if (seq !== reportRequestSeq) return;
       console.error(err);
-      if (state.lastSummary) {
-        restoreScopeUi(lastCommittedScope);
+      const saved =
+        requested.rangePreset === "current" ? summaryFromSnapshot(requested.period) : null;
+      state.reportFailed = !saved;
+      if (saved) {
+        state.stale.report = saved.savedAt || new Date().toISOString();
+        setReportStatus("");
+        commitSummary(saved.summary, requested);
+      } else if (state.lastSummary) {
+        // Put the controls back only if the user had changed them; a failed
+        // background refresh of the same scope has nothing to undo.
+        if (!sameScope(requested, lastCommittedScope)) restoreScopeUi(lastCommittedScope);
         setReportStatus("Could not update report. Showing previous data.", "error");
       } else {
+        // Nothing has ever loaded, so there is no data for the title to follow.
+        applyPeriodLabels();
         setReportStatus("Could not load report data.", "error");
       }
     }
+    syncOfflineBanner();
+    updateRetryTimer();
   }
 
   async function refreshAll() {
+    state.lastRefreshAt = Date.now();
+    state.listEnd = null;
     await Promise.allSettled([refreshReport(), refreshList(), refreshCategories()]);
     syncOfflineBanner();
+    if (!state.stale.report && !state.reportFailed) warmSummarySnapshots();
+    updateRetryTimer();
   }
 
   // ---------- PWA helpers: greeting, install prompt, shortcuts, connectivity ----------
@@ -1931,23 +2685,107 @@
     window.history.replaceState({}, "", nextUrl);
   }
 
+  // How long a resumed session trusts what is on screen before refetching.
+  const RESUME_REFRESH_MS = 5 * 60 * 1000;
+
+  // Runs when the app comes back to the foreground. Installed apps are resumed
+  // far more often than they are reloaded, so anything tied to "now" is
+  // re-evaluated here instead of only at startup.
+  function handleResume() {
+    const today = localIsoDate();
+    const dayChanged = today !== state.today;
+    state.today = today;
+    updateGreeting();
+    if (dayChanged) {
+      if ($("#add-sheet").hidden) $("#spent_at").value = "";
+      syncFormDate();
+    }
+    checkForAppUpdate();
+    // No check of navigator.onLine here: with no network the requests fail at
+    // once and the snapshot fallback recomputes "today" for the new date.
+    if (dayChanged || needsData() || Date.now() - state.lastRefreshAt > RESUME_REFRESH_MS) {
+      syncAndRefresh();
+    } else {
+      flushOutbox().then((changed) => changed && refreshAll());
+    }
+  }
+
   function initConnectivity() {
     const syncBtn = $("#sync-now-btn");
-    if (syncBtn) syncBtn.addEventListener("click", () => flushOutbox());
+    if (syncBtn) {
+      syncBtn.addEventListener("click", async () => {
+        if (bannerBusy) return;
+        bannerBusy = true;
+        syncOfflineBanner();
+        try {
+          // Leaving the app only helps if the auth wall is really there and
+          // answering right now, so ask once more before navigating.
+          if (state.authRequired && (await probeServer()) === "auth") {
+            // The service worker leaves this navigation to the browser, so the
+            // auth proxy can redirect, prompt or show its login page natively.
+            window.location.assign(`/?reauth=${Date.now()}`);
+            return;
+          }
+          await syncAndRefresh();
+        } finally {
+          bannerBusy = false;
+          syncOfflineBanner();
+        }
+      });
+    }
     window.addEventListener("online", () => {
       syncOfflineBanner();
-      flushOutbox();
+      syncAndRefresh();
     });
-    window.addEventListener("offline", syncOfflineBanner);
+    // Find out what "offline" means for this server: if it is unreachable the
+    // failed refresh puts up the banner; if it is on this machine nothing changes.
+    window.addEventListener("offline", () => refreshAll());
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && navigator.onLine !== false) {
-        flushOutbox();
-      }
+      if (document.visibilityState === "visible") handleResume();
     });
+    // Another tab queued, discarded or sent entries: the cards on screen and
+    // the server rows behind them are out of date.
+    let storageTimer = null;
+    window.addEventListener("storage", (e) => {
+      if (e.key === CHANGED_KEY) {
+        clearTimeout(storageTimer);
+        storageTimer = setTimeout(refreshAll, 400);
+        return;
+      }
+      if (e.key !== OUTBOX_KEY) return;
+      // A notice about entries the other tab has since dealt with is stale.
+      if (!readOutbox().length) outboxNotice = "";
+      // Whatever the other tab left queued is this tab's to send too, in case
+      // that tab is closed; the refresh below arms the timer for it.
+      queueNeedsRetry = readOutbox().length > 0;
+      syncOfflineBanner();
+      renderListPage();
+      clearTimeout(storageTimer);
+      storageTimer = setTimeout(refreshAll, 400);
+    });
+    // A window left visible across midnight gets no visibilitychange event.
+    setInterval(() => {
+      if (document.visibilityState === "visible" && localIsoDate() !== state.today) {
+        handleResume();
+      }
+    }, 60 * 1000);
     syncOfflineBanner();
   }
 
   // ---------- service worker ----------
+  // Browsers only look for a new worker on navigation, which a long-lived
+  // installed app rarely does; handleResume() calls this to check explicitly.
+  const UPDATE_CHECK_MS = 60 * 60 * 1000;
+  let swRegistration = null;
+  let lastUpdateCheck = Date.now();
+
+  function checkForAppUpdate() {
+    if (!swRegistration) return;
+    if (Date.now() - lastUpdateCheck < UPDATE_CHECK_MS) return;
+    lastUpdateCheck = Date.now();
+    swRegistration.update().catch(() => {});
+  }
+
   function registerSW() {
     if (!("serviceWorker" in navigator)) return;
 
@@ -1998,6 +2836,7 @@
     window.addEventListener("load", () => {
       navigator.serviceWorker.register("/sw.js", { scope: "/" })
         .then((reg) => {
+          swRegistration = reg;
           if (reg.waiting && navigator.serviceWorker.controller) {
             showUpdate(reg.waiting);
           }
@@ -2016,6 +2855,17 @@
 
   // ---------- bootstrap ----------
   document.addEventListener("DOMContentLoaded", async () => {
+    // Back from the auth proxy (see the "Sign in" action). That navigation
+    // skipped the service worker, so this document came from the network and
+    // may be newer than the cached scripts; restart from the cached shell.
+    if (new URLSearchParams(window.location.search).has("reauth")) {
+      window.location.replace("/");
+      return;
+    }
+    state.today = localIsoDate();
+    document.querySelectorAll("[data-currency]").forEach((el) => {
+      el.textContent = CURRENCY_CODE;
+    });
     updateGreeting();
     initForm();
     initTabs();
@@ -2030,8 +2880,6 @@
     applyLaunchParams();
     registerSW();
     await refreshAll();
-    if (navigator.onLine !== false && readOutbox().length > 0) {
-      await flushOutbox();
-    }
+    if ((await flushOutbox()) > 0) await refreshAll();
   });
 })();

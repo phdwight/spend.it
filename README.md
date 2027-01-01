@@ -4,18 +4,19 @@ A small **Progressive Web App** for tracking personal spending.
 Records save to a local **SQLite** database. Runs as a single **Docker** container.
 
 - Add expenses by **amount** + **category** (automatically normalized and
-  suggested from existing entries), with optional note.
+  suggested from existing entries), with optional note and photo.
 - Enter past expenses **retroactively** with the date picker.
 - See **daily / monthly / yearly** totals, date range filters, and per-category
   breakdowns in both **visual charts** (donut/bars, stacked/line) and
   **statement tables** with CSV export.
-- **Installable** PWA with offline app shell — open in a browser, "Install app",
-  and your data stays on your machine.
+- **Installable, offline-capable PWA** — the app starts with no network, shows
+  the data it last loaded, and queues new entries until the server is reachable
+  again. Nothing is loaded from third-party servers.
 
 ## Stack
 
 - **Backend:** FastAPI · SQLAlchemy 2 · SQLite
-- **Frontend:** Vanilla JS · Chart.js · Service Worker + Web App Manifest
+- **Frontend:** Vanilla JS · Chart.js (vendored) · Service Worker + Web App Manifest
 - **Container:** Python 3.12-slim, runs as non-root, persists DB to a volume
 
 ## Project layout
@@ -24,20 +25,25 @@ Records save to a local **SQLite** database. Runs as a single **Docker** contain
 spend.it/
 ├── Dockerfile
 ├── docker-compose.yml
-├── requirements.txt
-└── app/
-    ├── main.py          # FastAPI app + routes + static mount
-    ├── database.py      # engine / session / Base
-    ├── models.py        # Expense ORM model
-    ├── schemas.py       # Pydantic request/response models
-    ├── repository.py    # data access (single responsibility)
-    └── static/
-        ├── index.html
-        ├── app.js
-        ├── styles.css
-        ├── manifest.webmanifest
-        ├── sw.js
-        └── icons/       # SVG, favicon-32, apple-touch-icon, 192/512 + maskable PNGs
+├── .env.example             # APP_PORT / HOST_BIND / IMAGE template
+├── requirements.txt         # runtime dependencies
+├── requirements-dev.txt     # pytest, flake8
+├── app/
+│   ├── main.py              # FastAPI app, routes, static + service worker serving
+│   ├── database.py          # engine / session / Base / additive migrations
+│   ├── models.py            # Expense ORM model
+│   ├── schemas.py           # Pydantic request/response models
+│   ├── repository.py        # data access (single responsibility)
+│   └── static/
+│       ├── index.html
+│       ├── app.js
+│       ├── styles.css
+│       ├── manifest.webmanifest
+│       ├── sw.js
+│       ├── vendor/          # chart.umd.js (Chart.js 4.4.4, MIT)
+│       ├── icons/           # SVG, favicon-32, apple-touch-icon, 192/512 + maskable PNGs
+│       └── screenshots/     # install-dialog screenshots referenced by the manifest
+└── tests/                   # pytest: API, repository, static/PWA shell
 ```
 
 The architecture follows a thin-route + repository pattern:
@@ -85,7 +91,7 @@ docker compose up -d
 To pin to a specific version, set `IMAGE` in `.env`:
 
 ```bash
-IMAGE=ghcr.io/<owner>/spend.it:v1.2.3
+IMAGE=ghcr.io/<owner>/spend.it:1.2.3
 ```
 
 If the image is private, log in once on the host:
@@ -109,10 +115,11 @@ docker compose up -d
 
 Then browse to `http://localhost:9000`.
 
-| Variable    | Purpose                                       | Default   |
-| ----------- | --------------------------------------------- | --------- |
-| `APP_PORT`  | Port the app listens on (host **and** container) | `61700` |
-| `HOST_BIND` | Host interface to bind on                     | `0.0.0.0` |
+| Variable    | Purpose                                          | Default   |
+| ----------- | ------------------------------------------------ | --------- |
+| `APP_PORT`  | Port the app listens on (host **and** container) | `61700`   |
+| `HOST_BIND` | Host interface to bind on                        | `0.0.0.0` |
+| `IMAGE`     | Image reference compose runs                     | `ghcr.io/phdwight/spend.it:latest` |
 
 For a one-off run without editing `.env`:
 
@@ -135,15 +142,41 @@ To wipe data:
 docker compose down -v
 ```
 
+### Serve it over HTTPS (needed to install it on a phone)
+
+Browsers only allow service workers — and therefore installing and offline
+use — on a **secure origin**: `https://…` or `localhost`. Opening
+`http://192.168.x.x:61700` from a phone works as a plain web page, but it
+cannot be installed and will not work offline.
+
+Put any TLS-terminating reverse proxy in front and set `HOST_BIND=127.0.0.1`
+so the app is reachable only through it. A minimal
+[Caddy](https://caddyserver.com) config, with a hostname that resolves to your
+server:
+
+```
+spend.example.com {
+    reverse_proxy 127.0.0.1:61700
+}
+```
+
+A private overlay network that issues certificates (for example Tailscale's
+`tailscale serve`) works equally well and keeps the app off the public
+internet. Whatever you choose, add authentication at the proxy if anyone else
+can reach it: spend.it has no login of its own. When a proxy login expires
+while the installed app is open, the app keeps new entries queued and shows a
+**Sign in** button that reloads through the proxy.
+
 ## Run locally (no Docker)
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --port 61700
 ```
 
-Open http://127.0.0.1:61700. The SQLite file is created at `data/spendit.db`.
+Open http://127.0.0.1:61700. The SQLite file is created at `data/spendit.db`
+(override with `SPENDIT_DB_PATH`).
 
 ## Tests and lint
 
@@ -153,38 +186,77 @@ Install dev dependencies, then run pytest and flake8:
 pip install -r requirements-dev.txt
 python -m pytest -q
 python -m flake8 app tests
+node --check app/static/app.js && node --check app/static/sw.js
 ```
 
 flake8 is configured in [`.flake8`](.flake8) (max line length `100`, E203/W503
-ignored). Both commands must be clean before opening a PR.
+ignored). The frontend has no build step, so `node --check` is the only
+JavaScript gate; CI runs all of the above. Everything must be clean before
+opening a PR.
 
 ## API
 
-| Method | Path                          | Description                            |
-| ------ | ----------------------------- | -------------------------------------- |
-| POST   | `/api/expenses`               | Create an expense (date optional)      |
-| GET    | `/api/expenses`               | List expenses (filters: `start`, `end`, `limit`) |
-| DELETE | `/api/expenses/{id}`          | Delete an expense                      |
-| GET    | `/api/categories`             | List existing normalized expense categories |
-| GET    | `/api/reports/summary`        | Totals & counts by category + period (`period=daily\|monthly\|yearly`, optional `start`, `end`) |
-| GET    | `/api/health`                 | Health check                           |
+| Method | Path                   | Description |
+| ------ | ---------------------- | ----------- |
+| POST   | `/api/expenses`        | Create an expense. Body: `amount` (> 0, finite), `category`, optional `note`, `photo` (base64 JPEG/PNG/WebP/GIF data URL), `spent_at` (defaults to today), `client_id`. |
+| GET    | `/api/expenses`        | List expenses, newest first. Filters: `start`, `end`; paging: `limit` (1–1000, default 200), `offset`. The `X-Total-Count` response header carries the total for the same filters. |
+| DELETE | `/api/expenses/{id}`   | Delete an expense |
+| GET    | `/api/categories`      | List existing normalized expense categories, most used first |
+| GET    | `/api/reports/summary` | Totals & counts by category + period (`period=daily\|monthly\|yearly`, optional `start`, `end`, `today`) |
+| GET    | `/api/health`          | Health check |
 
 Interactive docs: http://localhost:61700/docs
 
+Details worth knowing:
+
+- **Idempotent creates.** `client_id` is an optional key (8–64 characters from
+  `A-Z a-z 0-9 _ -`) chosen by the client. The first request with a given key
+  returns `201`; sending it again returns `200` with the original expense and
+  stores nothing. The app sends one with every save, so a retry after a dropped
+  connection never produces a duplicate.
+- **The caller's date.** With no `start`/`end`, the summary's headline total
+  and category breakdown cover the *current* day, month or year, while the
+  trend series covers all data. "Current" is the server's date unless the
+  caller passes `today=YYYY-MM-DD` — the container runs in UTC, so the app
+  always sends the device's local date.
+- **Validation errors** return `422` with `type`, `loc` and `msg` per problem.
+  The rejected value is never echoed back.
+
 ## Install as a PWA
 
-1. Open the site in Chrome / Edge / Safari (over HTTPS, or `localhost`).
+1. Open the site in Chrome / Edge / Safari over **HTTPS or `localhost`** (see
+   [Serve it over HTTPS](#serve-it-over-https-needed-to-install-it-on-a-phone)).
 2. Tap the **Install** button in the header (or the browser's **Install app** /
    iOS **Share → Add to Home Screen** option).
 3. Launch from your home screen or app launcher — app shortcuts jump directly to
    **Add spending** (`/?action=add`) or **View reports** (`/?view=reports`).
-4. The app shell works offline with full PNG, maskable, and Apple Touch icons,
-   prompts before applying service-worker updates, and queues new expenses in
-   `localStorage` while offline — automatically syncing them when reconnected.
+
+What you get once installed:
+
+- **Starts offline.** The whole app shell, including the charting library, is
+  precached by the service worker. Nothing is fetched from a CDN.
+- **Read offline.** The first page of transactions and the daily, monthly and
+  yearly reports are kept from the last successful load and shown (with a
+  "showing data saved …" notice) whenever the server cannot be reached. Photos
+  and custom date ranges are not kept offline.
+- **Write offline.** New expenses are queued on the device, marked *Pending
+  sync*, and sent automatically when the app is open and back online. The app
+  icon shows a badge with the number waiting where the platform supports it.
+  Deleting entries needs a connection.
+- **Updates itself.** A new version is detected on launch and when the app
+  returns to the foreground; a banner offers **Reload** so a session is never
+  switched to new code mid-use.
+- **Private.** Expense data is never written to the service worker's cache.
+  The queue and the offline copy live in the browser's `localStorage` for that
+  origin; clearing site data removes them (and any unsent entries).
 
 ## Notes
 
 - This is a single-user, local-first app. There is no auth — don't expose it
   to the public internet without putting it behind a reverse proxy + auth.
-- Currency is rendered as a plain decimal so it works for any locale; change
-  the `Intl.NumberFormat` options in `app/static/app.js` if you want a symbol.
+- Amounts are shown as plain decimals labelled `PHP`. To change the label, edit
+  `CURRENCY_CODE` in `app/static/app.js`; number formatting follows the
+  device's locale.
+- Chart.js is vendored at `app/static/vendor/chart.umd.js`. To upgrade it,
+  replace that file with `dist/chart.umd.js` from the new `chart.js` npm
+  release and delete its trailing `//# sourceMappingURL=` line.
