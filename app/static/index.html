@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png" />
   <link rel="stylesheet" href="/static/styles.css" />
-  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script defer src="/static/vendor/chart.umd.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -35,7 +35,7 @@
           </svg>
           <span>Install</span>
         </button>
-        <button class="icon-btn" id="mail-btn" type="button" aria-label="Messages">
+        <button class="icon-btn" id="mail-btn" type="button" aria-label="Messages (coming soon)" title="Coming soon" disabled>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="5" width="18" height="14" rx="2"></rect>
             <path d="m3 7 9 6 9-6"></path>
@@ -51,7 +51,7 @@
 
     <div class="pwa-banner pwa-banner--offline" id="offline-banner" role="status" aria-live="polite" hidden>
       <span class="pwa-banner__text" id="offline-banner-text">You are offline. New entries will sync when reconnected.</span>
-      <button class="pwa-banner__action" id="sync-now-btn" type="button" hidden>Sync now</button>
+      <button class="pwa-banner__action" id="sync-now-btn" type="button" hidden>Retry</button>
     </div>
 
     <div class="pwa-banner pwa-banner--update" id="sw-update-banner" role="status" aria-live="polite" hidden>
@@ -80,6 +80,7 @@
       <!-- Deposits view: the list of expenses, styled as account cards -->
       <section class="view is-active" id="view-deposits">
         <h2 class="view-title">Transactions</h2>
+        <p id="list-status" class="report-status is-error" role="status" aria-live="polite" hidden></p>
         <div id="expense-list" class="account-list"></div>
         <nav id="pagination" class="pagination" aria-label="Transactions pages" hidden>
           <button id="page-prev" class="pagination__btn" type="button">Previous</button>
@@ -146,7 +147,7 @@
             <span class="delta-badge" id="period-delta" hidden></span>
           </div>
           <div class="report-hero__amount">
-            <span class="report-hero__cur maskable">PHP</span>
+            <span class="report-hero__cur maskable" data-currency>PHP</span>
             <span id="grand-total" class="report-hero__value maskable">—</span>
           </div>
           <div class="report-hero__stats">
@@ -203,7 +204,7 @@
               <canvas id="chart-period" aria-label="Spending over time"></canvas>
             </div>
             <div id="period-empty" class="chart-empty" hidden>
-              <p>Add expenses to see your spending trend over time.</p>
+              <p id="period-empty-msg">Add expenses to see your spending trend over time.</p>
             </div>
           </div>
         </div>
@@ -298,7 +299,7 @@
 
   <!-- Add spending sheet, opened by the center red button -->
   <div class="sheet-backdrop" id="add-sheet" hidden>
-    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1">
       <header class="sheet__head">
         <h2 id="sheet-title">Add spending</h2>
         <button class="sheet__close" id="sheet-close" type="button" aria-label="Close">✕</button>
@@ -307,7 +308,7 @@
       <form id="expense-form" class="form-grid" autocomplete="off">
         <label class="field">
           <span>Amount</span>
-          <input id="amount" name="amount" type="number" step="0.01" min="0.01" required inputmode="decimal" placeholder="0.00" />
+          <input id="amount" name="amount" type="number" step="0.01" min="0.01" max="1000000000000" required inputmode="decimal" placeholder="0.00" />
         </label>
 
         <label class="field">
@@ -332,29 +333,40 @@
           <span id="category-hint" class="cat-hint" aria-live="polite"></span>
         </div>
 
-        <label class="field field--wide">
-          <span>Note <em>(optional)</em></span>
+        <div class="field field--wide">
+          <label for="note">Note <em>(optional)</em></label>
           <input id="note" name="note" type="text" maxlength="255" placeholder="What was it for?" />
           <div class="photo-row">
-            <label class="photo-btn" for="photo-input">
+            <button class="photo-btn" id="photo-btn" type="button">
               <span aria-hidden="true">📷</span>
               <span>Attach photo</span>
-            </label>
-            <input id="photo-input" type="file" accept="image/*" capture="environment" hidden />
+            </button>
+            <input id="photo-input" type="file" accept="image/*" hidden />
             <div id="photo-preview" class="photo-preview" hidden>
               <img id="photo-preview-img" alt="Attached photo preview" />
               <button id="photo-clear" type="button" class="photo-clear" aria-label="Remove photo">✕</button>
             </div>
             <span id="photo-status" class="photo-status" aria-live="polite"></span>
           </div>
-        </label>
+        </div>
 
         <div class="form-actions">
-          <button type="submit" class="btn btn--primary">Save</button>
+          <button type="submit" class="btn btn--primary" id="save-btn">Save</button>
           <span id="form-status" class="form-status" role="status" aria-live="polite"></span>
         </div>
       </form>
     </div>
   </div>
+
+  <!-- Full-size view of an attached photo, opened from a transaction card -->
+  <div class="lightbox" id="photo-lightbox" role="dialog" aria-modal="true" aria-label="Attached photo" hidden>
+    <button class="lightbox__close" id="lightbox-close" type="button" aria-label="Close photo">✕</button>
+    <img id="lightbox-img" alt="Attached photo" />
+  </div>
+
+  <!-- Transient confirmations and errors, visible whichever view or sheet is open -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <noscript><p class="noscript">spend.it needs JavaScript to run.</p></noscript>
 </body>
 </html>

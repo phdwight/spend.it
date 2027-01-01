@@ -13,10 +13,11 @@ from app.schemas import ExpenseCreate, normalize_category
 
 
 def _make(session, amount: float, category: str, spent_at: date, note: str | None = None):
-    return repository.create_expense(
+    expense, _created = repository.create_expense(
         session,
         ExpenseCreate(amount=amount, category=category, note=note, spent_at=spent_at),
     )
+    return expense
 
 
 def test_create_expense_persists_fields(db_session) -> None:
@@ -30,14 +31,15 @@ def test_create_expense_persists_fields(db_session) -> None:
 
 
 def test_create_expense_defaults_spent_at_to_today(db_session) -> None:
-    expense = repository.create_expense(
+    expense, created = repository.create_expense(
         db_session, ExpenseCreate(amount=5.0, category="Coffee")
     )
+    assert created is True
     assert expense.spent_at == date.today()
 
 
 def test_create_expense_strips_whitespace(db_session) -> None:
-    expense = repository.create_expense(
+    expense, _created = repository.create_expense(
         db_session,
         ExpenseCreate(amount=1.0, category="  Food  ", note="  hi  ", spent_at=date.today()),
     )
@@ -323,3 +325,168 @@ def test_lightweight_migration_normalizes_existing_categories(db_session) -> Non
         )
     ]
     assert cats == ["Food", "Eating Out", "Other"]
+
+
+# ---------- idempotent create (client_id) ----------
+
+
+def test_create_expense_with_repeated_client_id_returns_original(db_session) -> None:
+    first, created = repository.create_expense(
+        db_session,
+        ExpenseCreate(amount=10.0, category="Food", client_id="abc12345"),
+    )
+    assert created is True
+
+    # A retry may carry different fields; the stored row wins and nothing is added.
+    second, created_again = repository.create_expense(
+        db_session,
+        ExpenseCreate(amount=99.0, category="Other", client_id="abc12345"),
+    )
+    assert created_again is False
+    assert second.id == first.id
+    assert second.amount == 10.0
+    assert repository.count_expenses(db_session) == 1
+
+
+def test_create_expense_without_client_id_never_dedupes(db_session) -> None:
+    for _ in range(2):
+        _expense, created = repository.create_expense(
+            db_session, ExpenseCreate(amount=1.0, category="Food")
+        )
+        assert created is True
+    assert repository.count_expenses(db_session) == 2
+
+
+def test_create_expense_recovers_from_client_id_race(db_session, monkeypatch) -> None:
+    """If the pre-insert lookup misses (concurrent request), the unique index
+    still stops the duplicate and the winner's row is returned."""
+    winner, _ = repository.create_expense(
+        db_session, ExpenseCreate(amount=10.0, category="Food", client_id="race-0001")
+    )
+    real_find = repository._find_by_client_id
+    calls = {"n": 0}
+
+    def miss_once(session, client_id):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real_find(session, client_id)
+
+    monkeypatch.setattr(repository, "_find_by_client_id", miss_once)
+    loser, created = repository.create_expense(
+        db_session, ExpenseCreate(amount=10.0, category="Food", client_id="race-0001")
+    )
+    assert created is False
+    assert loser.id == winner.id
+    assert repository.count_expenses(db_session) == 1
+
+
+# ---------- pagination ----------
+
+
+def test_list_expenses_offset_pages_through_results(db_session) -> None:
+    for day in range(1, 6):
+        _make(db_session, float(day), f"C{day}", date(2026, 1, day))
+
+    page1 = repository.list_expenses(db_session, limit=2, offset=0)
+    page2 = repository.list_expenses(db_session, limit=2, offset=2)
+    page3 = repository.list_expenses(db_session, limit=2, offset=4)
+    assert [e.category for e in page1] == ["C5", "C4"]
+    assert [e.category for e in page2] == ["C3", "C2"]
+    assert [e.category for e in page3] == ["C1"]
+
+
+def test_count_expenses_with_and_without_filters(db_session) -> None:
+    assert repository.count_expenses(db_session) == 0
+    _make(db_session, 1.0, "A", date(2026, 1, 1))
+    _make(db_session, 2.0, "B", date(2026, 2, 1))
+    _make(db_session, 3.0, "C", date(2026, 3, 1))
+
+    assert repository.count_expenses(db_session) == 3
+    assert repository.count_expenses(db_session, start=date(2026, 2, 1)) == 2
+    assert repository.count_expenses(db_session, end=date(2026, 1, 31)) == 1
+
+
+# ---------- additive migrations ----------
+
+
+def test_lightweight_migration_upgrades_legacy_schema(db_session) -> None:
+    """A database created before `photo` and `client_id` existed is upgraded in
+    place, keeps its rows, and gains the unique idempotency index."""
+    db_session.execute(text("DROP TABLE expenses"))
+    db_session.execute(
+        text(
+            "CREATE TABLE expenses ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " amount FLOAT NOT NULL,"
+            " category VARCHAR(64) NOT NULL,"
+            " note VARCHAR(255),"
+            " spent_at DATE NOT NULL,"
+            " created_at DATETIME NOT NULL)"
+        )
+    )
+    db_session.execute(
+        text(
+            "INSERT INTO expenses (amount, category, spent_at, created_at) "
+            "VALUES (12.5, 'Food', '2026-01-01', '2026-01-01 00:00:00')"
+        )
+    )
+    db_session.commit()
+
+    init_db()
+    init_db()  # idempotent: a second start must not fail
+
+    columns = {row[1] for row in db_session.execute(text("PRAGMA table_info(expenses)"))}
+    assert {"photo", "client_id"} <= columns
+    indexes = {row[1]: row[2] for row in db_session.execute(text("PRAGMA index_list(expenses)"))}
+    assert indexes.get("ux_expenses_client_id") == 1  # unique
+
+    legacy = repository.list_expenses(db_session)
+    assert [(e.amount, e.category, e.client_id) for e in legacy] == [(12.5, "Food", None)]
+
+    _, created = repository.create_expense(
+        db_session, ExpenseCreate(amount=1.0, category="Food", client_id="legacy-001")
+    )
+    _, created_again = repository.create_expense(
+        db_session, ExpenseCreate(amount=1.0, category="Food", client_id="legacy-001")
+    )
+    assert (created, created_again) == (True, False)
+
+
+def test_current_period_range_monthly_at_the_last_representable_month() -> None:
+    """December 9999 has no "first of next month" to subtract a day from."""
+    assert repository.current_period_range("monthly", today=date(9999, 12, 15)) == (
+        date(9999, 12, 1),
+        date(9999, 12, 31),
+    )
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "\t\n"])
+def test_create_expense_stores_blank_note_as_null(db_session, raw) -> None:
+    expense, _created = repository.create_expense(
+        db_session, ExpenseCreate(amount=1.0, category="Food", note=raw)
+    )
+    assert expense.note is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "food",
+        "  EATING   out ",
+        "co-WORKING space",
+        "straße",
+        "ß-ßeta",
+        "ǆungla",
+        "İstanbul",
+        "ΟΔΟΣ",
+    ],
+)
+def test_normalize_category_is_idempotent(raw) -> None:
+    """The value is normalized by the schema and again by the repository (and
+    by the startup migration); a second pass must never change it."""
+    once = normalize_category(raw)
+    assert normalize_category(once) == once
+
+
+def test_normalize_category_keeps_characters_that_uppercase_to_two() -> None:
+    assert normalize_category("ßeta-ß") == "ßeta-ß"
+    assert normalize_category("straße") == "Straße"

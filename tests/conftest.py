@@ -45,6 +45,6 @@ def db_session() -> Iterator:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    """FastAPI TestClient with lifespan disabled (schema handled by fixture)."""
+    """FastAPI TestClient; entering it runs the app lifespan (``init_db``)."""
     with TestClient(app) as c:
         yield c
