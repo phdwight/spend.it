@@ -137,3 +137,7 @@ class SummaryReport(BaseModel):
     by_period: list[PeriodTotal]
     by_period_category: list[PeriodCategoryTotal]
     grand_total: float
+    # When the trend is limited to one month or year: the last bucket with
+    # spending before it, so its first bucket still has something to be
+    # compared with. None when the trend is not limited or nothing precedes it.
+    previous_period: PeriodTotal | None = None

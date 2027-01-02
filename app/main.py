@@ -65,7 +65,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="spend.it", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="spend.it", version="1.3.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -145,26 +145,61 @@ def summary(
             "explicit range is given; defaults to the server's date."
         ),
     ),
+    month: str | None = Query(
+        default=None,
+        # Years 0001-9999, like `year` (no lookahead in this regex dialect).
+        pattern=r"^(\d{3}[1-9]|\d{2}[1-9]\d|\d[1-9]\d{2}|[1-9]\d{3})-(0[1-9]|1[0-2])$",
+        description=(
+            "Limit the daily report to the days of this month (YYYY-MM). "
+            "Ignored for other periods and when a range is given."
+        ),
+    ),
+    year: int | None = Query(
+        default=None,
+        ge=1,
+        le=9999,
+        description=(
+            "Limit the monthly report to the months of this year. "
+            "Ignored for other periods and when a range is given."
+        ),
+    ),
     session: Session = Depends(get_session),
 ) -> SummaryReport:
     # When no explicit range is given, scope the category breakdown and the
     # headline total to the *current* period (today / this month / this year)
-    # so they adjust as the user toggles. The trend bar chart still spans the
-    # full dataset to give long-range context. "Current" follows the caller's
-    # date when supplied, because the server usually runs in UTC.
-    if start is None and end is None:
-        cat_start, cat_end = repository.current_period_range(period, today)
+    # so they adjust as the user toggles. "Current" follows the caller's date
+    # when supplied, because the server usually runs in UTC.
+    #
+    # The trend spans the full dataset unless the caller limits it: `month`
+    # gives the daily report for the days of one month, `year` the monthly
+    # report for the months of one year. The app sends one for every Daily or
+    # Monthly report it shows (the current month or year unless another is
+    # picked) and none for the copy it keeps for offline use; leaving them
+    # optional also keeps the answer unchanged for callers that predate them.
+    # For a month or year that does not contain the current period, the
+    # headline covers that whole month or year. An explicit range overrides
+    # all of this and applies to both.
+    if start is not None or end is not None:
+        trend_start, trend_end = cat_start, cat_end = start, end
     else:
-        cat_start, cat_end = start, end
+        (trend_start, trend_end), (cat_start, cat_end) = repository.report_windows(
+            period, today, month, year
+        )
 
+    # Only a month or year picked through `month` / `year` has a "bucket
+    # before it" worth reporting; an explicit range is not one of those.
+    windowed = start is None and end is None and trend_start is not None
     return SummaryReport(
         period=period,
         by_category=repository.totals_by_category(session, cat_start, cat_end),
-        by_period=repository.totals_by_period(session, period, start, end),
+        by_period=repository.totals_by_period(session, period, trend_start, trend_end),
         by_period_category=repository.totals_by_period_and_category(
-            session, period, start, end
+            session, period, trend_start, trend_end
         ),
         grand_total=repository.grand_total(session, cat_start, cat_end),
+        previous_period=(
+            repository.last_period_before(session, period, trend_start) if windowed else None
+        ),
     )
 
 

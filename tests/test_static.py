@@ -281,6 +281,13 @@ def test_index_includes_category_suggestions_and_report_table(client) -> None:
     assert 'id="report-form-table"' in r.text
 
 
+def test_index_includes_the_report_window_picker(client) -> None:
+    """Daily is read one month at a time and Monthly one year at a time."""
+    html = client.get("/").text
+    for element_id in ("window-nav", "window-prev", "window-select", "window-next"):
+        assert f'id="{element_id}"' in html, element_id
+
+
 def test_hidden_attribute_not_overridden_by_queued_badge(client) -> None:
     css = client.get("/static/styles.css").text
     assert "[hidden] { display: none !important; }" in css

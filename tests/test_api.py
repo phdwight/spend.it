@@ -1,7 +1,7 @@
 """Integration tests for the FastAPI HTTP endpoints."""
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
 import pytest
 
@@ -125,8 +125,8 @@ def test_delete_expense_missing_returns_404(client) -> None:
 
 
 def test_summary_aggregates_by_category_and_period(client) -> None:
-    """When no range is given, by_category is scoped to the current period
-    window while by_period spans the full dataset."""
+    """With no range and no `month` / `year`, by_category is scoped to the
+    current period while by_period spans the full dataset."""
     today = date.today()
     last_year = date(today.year - 1, 1, 15)
 
@@ -148,10 +148,21 @@ def test_summary_aggregates_by_category_and_period(client) -> None:
         ("Food", 15.0),
         ("Transport", 30.0),
     }
-    # Bar chart still shows all data, bucketed by day.
-    bar_keys = {p["period"] for p in daily["by_period"]}
-    assert today.isoformat() in bar_keys
-    assert last_year.isoformat() in bar_keys
+    # Without `month` the trend spans all data, bucketed by day.
+    assert {p["period"] for p in daily["by_period"]} == {
+        today.isoformat(),
+        last_year.isoformat(),
+    }
+    assert daily["previous_period"] is None
+
+    # The same holds for the monthly (without `year`) and yearly trends.
+    monthly = client.get("/api/reports/summary", params={"period": "monthly"}).json()
+    assert {p["period"] for p in monthly["by_period"]} == {
+        today.strftime("%Y-%m"),
+        last_year.strftime("%Y-%m"),
+    }
+    yearly = client.get("/api/reports/summary", params={"period": "yearly"}).json()
+    assert {p["period"] for p in yearly["by_period"]} == {str(today.year), str(last_year.year)}
 
 
 def test_summary_categories_scope_to_current_period(client) -> None:
@@ -182,14 +193,14 @@ def test_summary_categories_scope_to_current_period(client) -> None:
 
 def test_summary_categories_empty_when_no_records_in_period(client) -> None:
     """Past records exist but none in the current daily window -> empty cats."""
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
-    _seed(client, [{"amount": 50, "category": "Food", "spent_at": yesterday}])
+    _seed(client, [{"amount": 50, "category": "Food", "spent_at": "2026-03-14"}])
 
-    daily = client.get("/api/reports/summary", params={"period": "daily"}).json()
+    params = {"period": "daily", "today": "2026-03-15"}
+    daily = client.get("/api/reports/summary", params=params).json()
     assert daily["grand_total"] == 0.0
     assert daily["by_category"] == []
-    # Bar chart still includes yesterday.
-    assert any(p["period"] == yesterday for p in daily["by_period"])
+    # The trend is not limited here, so it still includes the day before.
+    assert [p["period"] for p in daily["by_period"]] == ["2026-03-14"]
 
 
 def test_summary_empty_db_returns_zero(client) -> None:
@@ -200,6 +211,7 @@ def test_summary_empty_db_returns_zero(client) -> None:
         "by_period": [],
         "by_period_category": [],
         "grand_total": 0.0,
+        "previous_period": None,
     }
 
 
@@ -533,3 +545,210 @@ def test_create_expense_stores_category_exactly_as_it_reports_it(client) -> None
     created = client.post("/api/expenses", json={"amount": 1.0, "category": "ß-ßeta"}).json()
     assert created["category"] == "ß-ßeta"
     assert client.get("/api/categories").json() == ["ß-ßeta"]
+
+
+# ---------- summary: the daily report is read one month at a time ----------
+
+
+def _daily(client, **params) -> dict:
+    return client.get("/api/reports/summary", params={"period": "daily", **params}).json()
+
+
+def _seed_three_months(client) -> None:
+    _seed(
+        client,
+        [
+            {"amount": 5, "category": "Food", "spent_at": "2026-02-27"},
+            {"amount": 10, "category": "Food", "spent_at": "2026-03-01"},
+            {"amount": 20, "category": "Transport", "spent_at": "2026-03-14"},
+            {"amount": 40, "category": "Food", "spent_at": "2026-03-31"},
+            {"amount": 80, "category": "Food", "spent_at": "2026-04-01"},
+        ],
+    )
+
+
+def test_daily_summary_without_month_spans_all_days(client) -> None:
+    """`month` is opt-in, so callers that predate it (an installed copy of an
+    older app shell) keep getting the whole trend."""
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14")
+
+    assert len(body["by_period"]) == 5
+    assert body["grand_total"] == 20.0  # headline is still today's
+    assert body["previous_period"] is None
+
+
+def test_daily_summary_for_the_current_month(client) -> None:
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14", month="2026-03")
+
+    assert [p["period"] for p in body["by_period"]] == ["2026-03-01", "2026-03-14", "2026-03-31"]
+    assert {r["period"][:7] for r in body["by_period_category"]} == {"2026-03"}
+    # Today is in that month, so the headline is today's.
+    assert body["grand_total"] == 20.0
+    assert body["by_category"] == [{"category": "Transport", "total": 20.0, "count": 1}]
+    # The last day with spending before the month, for "vs previous".
+    assert body["previous_period"] == {"period": "2026-02-27", "total": 5.0, "count": 1}
+
+
+def test_daily_summary_for_a_selected_past_month(client) -> None:
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14", month="2026-02")
+
+    assert [p["period"] for p in body["by_period"]] == ["2026-02-27"]
+    # A past month has no "today": the headline covers the whole month.
+    assert body["grand_total"] == 5.0
+    assert body["by_category"] == [{"category": "Food", "total": 5.0, "count": 1}]
+    assert body["previous_period"] is None  # nothing was recorded before it
+
+
+def test_daily_summary_for_a_future_month_uses_the_whole_month_too(client) -> None:
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14", month="2026-04")
+
+    assert [p["period"] for p in body["by_period"]] == ["2026-04-01"]
+    assert body["grand_total"] == 80.0
+    assert body["previous_period"] == {"period": "2026-03-31", "total": 40.0, "count": 1}
+
+
+def test_daily_summary_month_with_no_spending_is_empty(client) -> None:
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14", month="2025-12")
+    assert body["by_period"] == [] and body["by_period_category"] == []
+    assert body["by_category"] == [] and body["grand_total"] == 0.0
+
+
+def test_daily_summary_explicit_range_overrides_month(client) -> None:
+    _seed_three_months(client)
+    body = _daily(client, today="2026-03-14", month="2026-02", start="2026-03-30", end="2026-04-02")
+    assert [p["period"] for p in body["by_period"]] == ["2026-03-31", "2026-04-01"]
+    assert body["grand_total"] == 120.0
+
+
+@pytest.mark.parametrize("period", ["monthly", "yearly"])
+def test_summary_month_is_ignored_for_other_periods(client, period) -> None:
+    _seed_three_months(client)
+    params = {"period": period, "today": "2026-03-14"}
+    plain = client.get("/api/reports/summary", params=params).json()
+    with_month = client.get("/api/reports/summary", params={**params, "month": "2026-02"}).json()
+    assert with_month == plain
+    assert len(plain["by_period"]) == (3 if period == "monthly" else 1)
+
+
+# ---------- summary: the monthly report is read one year at a time ----------
+
+
+def _monthly(client, **params) -> dict:
+    return client.get("/api/reports/summary", params={"period": "monthly", **params}).json()
+
+
+def _seed_three_years(client) -> None:
+    _seed(
+        client,
+        [
+            {"amount": 3, "category": "Food", "spent_at": "2024-06-10"},
+            {"amount": 5, "category": "Food", "spent_at": "2025-12-31"},
+            {"amount": 10, "category": "Food", "spent_at": "2026-01-01"},
+            {"amount": 20, "category": "Transport", "spent_at": "2026-03-14"},
+            {"amount": 40, "category": "Food", "spent_at": "2026-03-20"},
+            {"amount": 80, "category": "Food", "spent_at": "2026-12-31"},
+            {"amount": 160, "category": "Food", "spent_at": "2027-01-01"},
+        ],
+    )
+
+
+def test_monthly_summary_without_year_spans_all_months(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14")
+
+    assert [p["period"] for p in body["by_period"]] == [
+        "2024-06", "2025-12", "2026-01", "2026-03", "2026-12", "2027-01"
+    ]
+    assert body["grand_total"] == 60.0  # headline is still the current month's
+    assert body["previous_period"] is None
+
+
+def test_monthly_summary_for_the_current_year(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14", year=2026)
+
+    assert body["by_period"] == [
+        {"period": "2026-01", "total": 10.0, "count": 1},
+        {"period": "2026-03", "total": 60.0, "count": 2},
+        {"period": "2026-12", "total": 80.0, "count": 1},
+    ]
+    assert {r["period"][:4] for r in body["by_period_category"]} == {"2026"}
+    # Today is in that year, so the headline is the current month's.
+    assert body["grand_total"] == 60.0
+    assert [c["category"] for c in body["by_category"]] == ["Food", "Transport"]
+    # The last month with spending before the year, for "vs previous".
+    assert body["previous_period"] == {"period": "2025-12", "total": 5.0, "count": 1}
+
+
+def test_monthly_summary_for_a_selected_past_year(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14", year=2025)
+
+    assert [p["period"] for p in body["by_period"]] == ["2025-12"]
+    # A past year has no current month: the headline covers the whole year.
+    assert body["grand_total"] == 5.0
+    assert body["by_category"] == [{"category": "Food", "total": 5.0, "count": 1}]
+    assert body["previous_period"] == {"period": "2024-06", "total": 3.0, "count": 1}
+
+
+def test_summary_explicit_range_has_no_previous_period(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14", year=2026, start="2026-01-01", end="2026-12-31")
+    assert body["previous_period"] is None
+
+
+def test_monthly_summary_year_with_no_spending_is_empty(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14", year=2020)
+    assert body["by_period"] == [] and body["by_period_category"] == []
+    assert body["by_category"] == [] and body["grand_total"] == 0.0
+
+
+def test_monthly_summary_explicit_range_overrides_year(client) -> None:
+    _seed_three_years(client)
+    body = _monthly(client, today="2026-03-14", year=2024, start="2025-12-01", end="2026-01-31")
+    assert [p["period"] for p in body["by_period"]] == ["2025-12", "2026-01"]
+    assert body["grand_total"] == 15.0
+
+
+@pytest.mark.parametrize("period", ["daily", "yearly"])
+def test_summary_year_is_ignored_for_other_periods(client, period) -> None:
+    _seed_three_years(client)
+    params = {"period": period, "today": "2026-03-14"}
+    plain = client.get("/api/reports/summary", params=params).json()
+    with_year = client.get("/api/reports/summary", params={**params, "year": 2024}).json()
+    assert with_year == plain
+    if period == "yearly":
+        assert [p["period"] for p in plain["by_period"]] == ["2024", "2025", "2026", "2027"]
+
+
+@pytest.mark.parametrize("year", ["0", "10000", "-2026", "twenty", "2026.5"])
+def test_summary_rejects_malformed_year(client, year) -> None:
+    r = client.get("/api/reports/summary", params={"period": "monthly", "year": year})
+    assert r.status_code == 422
+
+
+def test_monthly_summary_accepts_extreme_years(client) -> None:
+    for year in (1, 9999):
+        r = client.get("/api/reports/summary", params={"period": "monthly", "year": year})
+        assert r.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "month", ["2026-13", "2026-00", "2026-3", "0000-01", "March", "2026-03-01", "26-05", ""]
+)
+def test_summary_rejects_malformed_month(client, month) -> None:
+    r = client.get("/api/reports/summary", params={"period": "daily", "month": month})
+    assert r.status_code == 422
+
+
+def test_daily_summary_accepts_extreme_months(client) -> None:
+    # Two-digit years typed into a date field are stored as e.g. 0026-05-01.
+    for month in ("0001-01", "0026-05", "0999-12", "1000-01", "9999-12"):
+        r = client.get("/api/reports/summary", params={"period": "daily", "month": month})
+        assert r.status_code == 200
