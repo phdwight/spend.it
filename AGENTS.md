@@ -148,13 +148,39 @@ Request lifecycle (typical create):
 5. `ExpenseRead.model_validate(...)` shapes the response from the ORM row.
 
 Aggregations are computed in SQL via `func.strftime(...)` keyed by
-`_PERIOD_FORMATS` in [app/repository.py](app/repository.py). The summary
-endpoint scopes the **category breakdown and headline total** to the current
-period (`current_period_range`) while the **trend series** spans the full
-dataset — a deliberate split documented inline in `summary()` in
-[app/main.py](app/main.py) and asserted in [tests/test_api.py](tests/test_api.py).
-"Current" is defined by the caller's `today` query parameter when present,
-because the container's clock is UTC and the user's is not.
+`_PERIOD_FORMATS` in [app/repository.py](app/repository.py). With no explicit
+range, `repository.report_windows()` decides what a report covers, as two
+date windows:
+
+- **Trend** (`by_period`, `by_period_category`): the whole dataset, unless
+  the caller limits it with `month` (daily: the days of one month) or `year`
+  (monthly: the months of one year). The limit is opt-in on purpose: an
+  installed copy of an older shell keeps running after a deploy until its
+  user accepts the update, and it must keep getting what it expects.
+- **Headline** (`by_category`, `grand_total`): the current period — today,
+  this month, this year — when it falls inside the trend. A month or year
+  that does not contain it has no current period, so there the headline is
+  that whole month or year.
+- **`previous_period`**: for a limited trend, the last bucket with spending
+  before it (`last_period_before`), so its first bucket can still be compared
+  with something.
+
+An explicit `start`/`end` overrides all of it. This split is documented inline in
+`summary()` in [app/main.py](app/main.py) and asserted in
+[tests/test_api.py](tests/test_api.py). "Current" is defined by the caller's
+`today` query parameter when present, because the container's clock is UTC
+and the user's is not.
+
+In the app, Daily always shows one month and Monthly one year: its
+*window* (`windowKind`, `state.picked`, `syncWindowNav`, `setReportWindow` in
+[app/static/app.js](app/static/app.js)). `state.picked` holds null for the
+current month or year, so an untouched report follows the calendar, and
+`windowParam()` always names the window in the request. The picker's options
+are the months and years that have spending (`state.known`, read off the
+unlimited monthly summary that `warmSummarySnapshots` fetches). "All time"
+and the date ranges send no window. The committed scope remembers which
+month or year "current" was (`lastCommittedScope.windowKey`, `.day`), so
+labels describe the data on screen even if the calendar has moved on since.
 
 The expense list is paged on the server: `GET /api/expenses?limit=&offset=`
 plus an `X-Total-Count` header. The client holds one page at a time
@@ -168,8 +194,8 @@ Derived UI values (active scope label, drill-in totals, deltas) are computed in
 `resolveActiveScope()` / `renderFromState()` in
 [app/static/app.js](app/static/app.js). They describe the data on screen, so
 they read `lastCommittedScope` (the scope that data was fetched for) and never
-the range controls in `state`, which may hold a selection still in flight. The module-scoped `state` object is the
-single client-side store.
+the range controls in `state`, which may hold a selection still in flight.
+The module-scoped `state` object is the single client-side store.
 
 ### Offline model
 
@@ -197,12 +223,27 @@ plays no part in data.
   `storage` listener: it reacts to outbox changes and to `CHANGED_KEY`, which
   `notifyOtherTabs()` writes after a direct save or delete.
 - **Snapshot** (`SNAPSHOT_KEY`, `saveSnapshot`, `summaryFromSnapshot`,
-  `useSavedList`). After each successful fetch the first list page (without
-  photos), the categories, and the default-scope summary for every period are
-  saved. When a fetch fails, `refreshList` / `refreshReport` fall back to it
-  and set `state.stale`, which drives the "showing data saved …" banner.
-  `summaryFromSnapshot` recomputes the current-period numbers for *today's*
-  bucket, so yesterday's copy is never shown as today's total.
+  `useSavedList`). After each successful refresh the first list page (without
+  photos) and the categories are saved, and `warmSummarySnapshots` fetches
+  the *unlimited* trend of every period and saves it (the most recent
+  `SNAPSHOT_MAX_BUCKETS` buckets). When a fetch fails, `refreshList` /
+  `refreshReport` fall back to the copy and set `state.stale`, which drives
+  the "showing data saved …" banner. `summaryFromSnapshot(period, windowKey)`
+  cuts the report of any month or year out of that copy: the current one
+  with its headline recomputed for *today's* bucket (so yesterday's copy is
+  never shown as today's total), or a picked one with the whole month or
+  year as headline. A picked window is only served when the copy is known to
+  cover it (`trimmed`; an empty month or year it covers is a valid empty
+  report); otherwise picking it offline fails and the picker goes back.
+  `patchSummarySnapshot` puts the rows of the month or year just shown into
+  the copy straight away, so it is not older than the screen — but only for
+  a month or year the copy already covers, or the coverage test above would
+  be fooled. A warm step that failed (`state.warmFailed`) is retried by the
+  retry timer. Opening a report whose picker was left on a month or year
+  that cannot be served (from another period or from a date range) falls
+  back to the current one instead, since that picker cannot be reached
+  without opening the report. Date ranges are never served from the copy.
+  The picker's list of months and years is read off the monthly copy.
 - **Priority.** Both share the origin's `localStorage` quota. `writeOutbox`
   deletes the snapshot and retries if it hits the quota: unsent entries matter
   more than a read-only copy.
@@ -308,7 +349,7 @@ plays no part in data.
 | ----- | -------- | ----- |
 | Privacy | No third-party network calls from the server, and none from the app shell in the browser (only FastAPI's `/docs` page loads Swagger UI from a CDN). User data is never put in Cache Storage. | [app/static/index.html](app/static/index.html), [app/static/sw.js](app/static/sw.js) |
 | Domain model | One flat table `expenses`. No categories table; category is a free-text string normalized on save via `normalize_category` and grouped case-insensitively in SQL. `GET /api/categories` returns existing normalized suggestions ordered by frequency. | [app/models.py](app/models.py), [app/schemas.py](app/schemas.py) |
-| Reporting scope | "Headline total" and "By category" are scoped to the current period (per the caller's `today`); the trend series is unscoped. Tests assert both behaviors. | `summary()` in [app/main.py](app/main.py), [tests/test_api.py](tests/test_api.py) |
+| Reporting scope | The app reads the daily trend one month at a time and the monthly trend one year at a time (current by default, selectable); the API limits the trend only when `month` / `year` is sent. "Headline total" and "By category" are the current period (per the caller's `today`), or the whole picked month or year when it does not contain it. Tests assert all of it. | `summary()` in [app/main.py](app/main.py), [tests/test_api.py](tests/test_api.py) |
 | Idempotency | `client_id` on create; replay returns `200` + original row. Rows without one are never deduplicated. | `create_expense` in [app/repository.py](app/repository.py) |
 | Photos | Resized client-side to ≤480 px JPEG quality `0.72`. The server accepts only base64 JPEG/PNG/WebP/GIF data URLs (`_PHOTO_RE`), capped by `_MAX_PHOTO_LEN`. SVG is rejected. Photos open in an in-app lightbox because browsers block navigating to `data:` URLs. | [app/static/app.js](app/static/app.js), [app/schemas.py](app/schemas.py) |
 | Offline | Shell from the service worker; data from a `localStorage` snapshot; writes through an idempotent outbox. Deletes are online-only. | "Offline model" above |
@@ -438,6 +479,8 @@ app.main  -->  app.repository  -->  app.models  -->  app.database
 | Client-side state | `state` in [app/static/app.js](app/static/app.js) |
 | Currency formatting and label | `fmt()` and `CURRENCY_CODE` in [app/static/app.js](app/static/app.js) |
 | Period labels (UI strings) | `periodLabels()` in [app/static/app.js](app/static/app.js) |
+| What a report covers with no range | `report_windows()` in [app/repository.py](app/repository.py) |
+| Month / year a report is pointed at | `state.picked` and `requestedScope()` in [app/static/app.js](app/static/app.js) |
 | `localStorage` keys | `OUTBOX_KEY`, `SNAPSHOT_KEY`, `CHANGED_KEY` in [app/static/app.js](app/static/app.js) |
 | Deployment port | `APP_PORT` in [.env.example](.env.example) |
 | DB path | `$SPENDIT_DB_PATH` (`DB_PATH` in [app/database.py](app/database.py)) |
@@ -452,11 +495,13 @@ of inlining a literal.
 ### Extension points
 
 - **New report period** (e.g. weekly): add a key to `_PERIOD_FORMATS`, extend
-  `current_period_range` (both in [app/repository.py](app/repository.py)), add
-  the literal to `Literal[...]` in `summary()` ([app/main.py](app/main.py)),
-  add a `data-period` chip in [app/static/index.html](app/static/index.html),
-  and extend `periodLabels()`, `currentBucketKey()`, the bucket-label helpers
-  and the period list in `warmSummarySnapshots()` in app.js.
+  `current_period_range` and `report_windows` (all in
+  [app/repository.py](app/repository.py)), add the literal to `Literal[...]`
+  in `summary()` ([app/main.py](app/main.py)), add a `data-period` chip in
+  [app/static/index.html](app/static/index.html), and extend `periodLabels()`,
+  `currentBucketKey()`, the bucket-label helpers, `windowKind()` (if the new
+  period is read through a window) and the period list in
+  `warmSummarySnapshots()` in app.js.
 - **New API endpoint**: add a route in [app/main.py](app/main.py); push all DB
   work into a new function in [app/repository.py](app/repository.py); add
   request/response schemas to [app/schemas.py](app/schemas.py). If the app
@@ -530,7 +575,7 @@ a project this size.
 
 ### Pre-merge checklist
 
-- [ ] `python -m pytest -q` is green (140+ tests).
+- [ ] `python -m pytest -q` is green (189+ tests).
 - [ ] `python -m flake8 app tests` is clean (config in [.flake8](.flake8),
       `max-line-length = 100`).
 - [ ] `node --check app/static/app.js` and `node --check app/static/sw.js` pass.

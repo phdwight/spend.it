@@ -8,7 +8,9 @@ Records save to a local **SQLite** database. Runs as a single **Docker** contain
 - Enter past expenses **retroactively** with the date picker.
 - See **daily / monthly / yearly** totals, date range filters, and per-category
   breakdowns in both **visual charts** (donut/bars, stacked/line) and
-  **statement tables** with CSV export.
+  **statement tables** with CSV export. Daily shows the days of one month and
+  Monthly the months of one year — the current ones by default, with a picker
+  to go back.
 - **Installable, offline-capable PWA** — the app starts with no network, shows
   the data it last loaded, and queues new entries until the server is reachable
   again. Nothing is loaded from third-party servers.
@@ -202,7 +204,7 @@ opening a PR.
 | GET    | `/api/expenses`        | List expenses, newest first. Filters: `start`, `end`; paging: `limit` (1–1000, default 200), `offset`. The `X-Total-Count` response header carries the total for the same filters. |
 | DELETE | `/api/expenses/{id}`   | Delete an expense |
 | GET    | `/api/categories`      | List existing normalized expense categories, most used first |
-| GET    | `/api/reports/summary` | Totals & counts by category + period (`period=daily\|monthly\|yearly`, optional `start`, `end`, `today`) |
+| GET    | `/api/reports/summary` | Totals & counts by category + period (`period=daily\|monthly\|yearly`, optional `start`, `end`, `today`, `month`, `year`) |
 | GET    | `/api/health`          | Health check |
 
 Interactive docs: http://localhost:61700/docs
@@ -214,11 +216,22 @@ Details worth knowing:
   returns `201`; sending it again returns `200` with the original expense and
   stores nothing. The app sends one with every save, so a retry after a dropped
   connection never produces a duplicate.
-- **The caller's date.** With no `start`/`end`, the summary's headline total
-  and category breakdown cover the *current* day, month or year, while the
-  trend series covers all data. "Current" is the server's date unless the
-  caller passes `today=YYYY-MM-DD` — the container runs in UTC, so the app
-  always sends the device's local date.
+- **What a report covers.** With no `start`/`end`, the trend series covers
+  all data unless it is limited to one window:
+  - `period=daily&month=YYYY-MM` returns the days of that month.
+  - `period=monthly&year=YYYY` returns the months of that year.
+
+  The app asks for one whenever it shows a Daily or Monthly report (the
+  current month or year unless another is picked). "All time" and the copy it
+  keeps for offline use leave it out. The headline total and category breakdown
+  cover the *current* day, month or year. A month or year that does not
+  contain it has no current one, so there they cover that whole month or year.
+  When the trend is limited, `previous_period` is the last day or month with
+  spending before it, for "vs previous" comparisons. An explicit `start`/`end`
+  overrides all of this and applies to both the trend and the headline.
+- **The caller's date.** "Current" is the server's date unless the caller
+  passes `today=YYYY-MM-DD` — the container runs in UTC, so the app always
+  sends the device's local date.
 - **Validation errors** return `422` with `type`, `loc` and `msg` per problem.
   The rejected value is never echoed back.
 
@@ -237,8 +250,10 @@ What you get once installed:
   precached by the service worker. Nothing is fetched from a CDN.
 - **Read offline.** The first page of transactions and the daily, monthly and
   yearly reports are kept from the last successful load and shown (with a
-  "showing data saved …" notice) whenever the server cannot be reached. Photos
-  and custom date ranges are not kept offline.
+  "showing data saved …" notice) whenever the server cannot be reached. That
+  covers the current month and year and recent earlier ones (about the last
+  120 days with spending for Daily). Photos, older history and custom date
+  ranges are not kept offline.
 - **Write offline.** New expenses are queued on the device, marked *Pending
   sync*, and sent automatically when the app is open and back online. The app
   icon shows a badge with the number waiting where the platform supports it.

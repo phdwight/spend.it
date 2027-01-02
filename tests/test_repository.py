@@ -490,3 +490,86 @@ def test_normalize_category_is_idempotent(raw) -> None:
 def test_normalize_category_keeps_characters_that_uppercase_to_two() -> None:
     assert normalize_category("ßeta-ß") == "ßeta-ß"
     assert normalize_category("straße") == "Straße"
+
+
+# ---------- report windows ----------
+
+
+@pytest.mark.parametrize("period", ["daily", "monthly", "yearly"])
+def test_report_windows_trend_is_unbounded_unless_asked(period) -> None:
+    today = date(2026, 2, 14)
+    trend, headline = repository.report_windows(period, today)
+    assert trend == (None, None)
+    assert headline == repository.current_period_range(period, today)
+
+
+def test_report_windows_daily_current_month_keeps_today_as_headline() -> None:
+    today = date(2026, 2, 14)
+    trend, headline = repository.report_windows("daily", today, month="2026-02")
+    assert trend == (date(2026, 2, 1), date(2026, 2, 28))
+    assert headline == (today, today)
+
+
+@pytest.mark.parametrize(
+    ("month", "expected"),
+    [
+        ("2026-01", (date(2026, 1, 1), date(2026, 1, 31))),
+        ("2024-02", (date(2024, 2, 1), date(2024, 2, 29))),  # leap year
+        ("2026-12", (date(2026, 12, 1), date(2026, 12, 31))),  # a future month
+        ("0026-05", (date(26, 5, 1), date(26, 5, 31))),
+    ],
+)
+def test_report_windows_daily_other_month_uses_whole_month_as_headline(month, expected) -> None:
+    trend, headline = repository.report_windows("daily", date(2026, 2, 14), month=month)
+    assert trend == expected
+    assert headline == expected
+
+
+def test_report_windows_monthly_current_year_keeps_this_month_as_headline() -> None:
+    trend, headline = repository.report_windows("monthly", date(2026, 2, 14), year=2026)
+    assert trend == (date(2026, 1, 1), date(2026, 12, 31))
+    assert headline == (date(2026, 2, 1), date(2026, 2, 28))
+
+
+@pytest.mark.parametrize("year", [2025, 2027, 1, 9999])
+def test_report_windows_monthly_other_year_uses_whole_year_as_headline(year) -> None:
+    trend, headline = repository.report_windows("monthly", date(2026, 2, 14), year=year)
+    assert trend == (date(year, 1, 1), date(year, 12, 31))
+    assert headline == trend
+
+
+def test_report_windows_month_and_year_only_apply_to_their_own_period() -> None:
+    today = date(2026, 2, 14)
+    unbounded = ((None, None), repository.current_period_range("yearly", today))
+    assert repository.report_windows("yearly", today, "2020-01", 2020) == unbounded
+    assert repository.report_windows("daily", today, year=2020)[0] == (None, None)
+    assert repository.report_windows("monthly", today, month="2020-05")[0] == (None, None)
+
+
+# ---------- last bucket before a window ----------
+
+
+def test_last_period_before_returns_the_latest_earlier_bucket(db_session) -> None:
+    _make(db_session, 3.0, "A", date(2025, 11, 30))
+    _make(db_session, 5.0, "A", date(2025, 12, 30))
+    _make(db_session, 7.0, "B", date(2025, 12, 30))
+    _make(db_session, 9.0, "A", date(2026, 1, 1))
+
+    before = date(2026, 1, 1)
+    daily = repository.last_period_before(db_session, "daily", before)
+    monthly = repository.last_period_before(db_session, "monthly", before)
+    yearly = repository.last_period_before(db_session, "yearly", before)
+    assert (daily.period, daily.total, daily.count) == ("2025-12-30", 12.0, 2)
+    assert (monthly.period, monthly.total, monthly.count) == ("2025-12", 12.0, 2)
+    assert (yearly.period, yearly.total, yearly.count) == ("2025", 15.0, 3)
+
+
+def test_last_period_before_is_none_when_nothing_precedes(db_session) -> None:
+    _make(db_session, 9.0, "A", date(2026, 1, 1))
+    assert repository.last_period_before(db_session, "daily", date(2026, 1, 1)) is None
+    assert repository.last_period_before(db_session, "monthly", date(2020, 1, 1)) is None
+
+
+def test_last_period_before_rejects_unknown_period(db_session) -> None:
+    with pytest.raises(ValueError):
+        repository.last_period_before(db_session, "weekly", date(2026, 1, 1))

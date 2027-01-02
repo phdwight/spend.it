@@ -605,6 +605,47 @@ button, .tab, .chip, .cat-chip, .preset-pill, .navitem, .fab {
   background: rgba(31, 58, 71, 0.08);
 }
 
+/* month picker of the daily report / year picker of the monthly report */
+.window-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+.window-nav[hidden] { display: none; }
+.window-nav__step {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--navy);
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.window-nav__step:hover { background: var(--surface-2); }
+.window-nav__step:disabled { opacity: 0.4; cursor: default; }
+.window-nav__step:disabled:hover { background: var(--surface); }
+.window-nav__select {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--navy);
+  font-family: inherit;
+  font-size: 0.92rem;
+  font-weight: 700;
+  padding: 0.45rem 0.75rem;
+  border-radius: 999px;
+  min-width: 11.5rem;
+  max-width: 100%;
+  text-align: center;
+  text-align-last: center;
+  cursor: pointer;
+}
+
 .range-panel {
   background: var(--surface-2);
   border: 1px solid var(--border);

@@ -115,6 +115,14 @@
           </button>
         </div>
 
+        <!-- The month the daily report covers, or the year the monthly report
+             covers. Shown for Daily and Monthly when no date range is set. -->
+        <div class="window-nav" id="window-nav">
+          <button type="button" class="window-nav__step" id="window-prev" aria-label="Previous">‹</button>
+          <select class="window-nav__select" id="window-select" aria-label="Month or year shown"></select>
+          <button type="button" class="window-nav__step" id="window-next" aria-label="Next" disabled>›</button>
+        </div>
+
         <div class="range-panel" id="range-panel" hidden>
           <div class="preset-row" role="group" aria-label="Quick date ranges">
             <button type="button" class="preset-pill is-active" data-range-preset="current">Current</button>

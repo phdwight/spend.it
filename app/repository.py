@@ -38,6 +38,37 @@ def current_period_range(period: str, today: date | None = None) -> tuple[date, 
     raise ValueError(f"Unsupported period '{period}'")
 
 
+def report_windows(
+    period: str,
+    today: date | None = None,
+    month: str | None = None,
+    year: int | None = None,
+) -> tuple[tuple[date | None, date | None], tuple[date, date]]:
+    """Date windows for a report with no explicit range: ``(trend, headline)``.
+
+    The trend is unbounded unless the caller asks for one window of it: the
+    daily report can be limited to the days of ``month`` ("YYYY-MM") and the
+    monthly report to the months of ``year``. Each applies to its own period
+    only.
+
+    The headline (total and category breakdown) is the current period — today,
+    this month, this year — whenever it falls inside the trend. A month or
+    year that does not contain it has no "current" period, so there the
+    headline covers that whole month or year.
+    """
+    today = today or date.today()
+    current = current_period_range(period, today)
+    if period == "daily" and month:
+        month_year, month_number = (int(part) for part in month.split("-"))
+        trend = current_period_range("monthly", date(month_year, month_number, 1))
+    elif period == "monthly" and year:
+        trend = current_period_range("yearly", date(year, 1, 1))
+    else:
+        return (None, None), current
+    headline = current if trend[0] <= today <= trend[1] else trend
+    return trend, headline
+
+
 def _in_range(stmt: Select, start: date | None, end: date | None) -> Select:
     """Restrict a statement to the inclusive ``spent_at`` window."""
     if start is not None:
@@ -160,6 +191,29 @@ def totals_by_period(
         PeriodTotal(period=row[0], total=float(row[1]), count=int(row[2]))
         for row in session.execute(stmt)
     ]
+
+
+def last_period_before(session: Session, period: str, before: date) -> PeriodTotal | None:
+    """The most recent bucket with spending that ends before ``before``.
+
+    A trend limited to one month or year starts at its first bucket; this is
+    what that bucket is compared with ("+12% vs December").
+    """
+    if period not in _PERIOD_FORMATS:
+        raise ValueError(f"Unsupported period '{period}'")
+
+    bucket = func.strftime(_PERIOD_FORMATS[period], Expense.spent_at).label("bucket")
+    stmt = (
+        select(bucket, func.sum(Expense.amount), func.count(Expense.id))
+        .where(Expense.spent_at < before)
+        .group_by(bucket)
+        .order_by(bucket.desc())
+        .limit(1)
+    )
+    row = session.execute(stmt).first()
+    if row is None:
+        return None
+    return PeriodTotal(period=row[0], total=float(row[1]), count=int(row[2]))
 
 
 def totals_by_period_and_category(

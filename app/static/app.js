@@ -67,11 +67,16 @@
         }
       }),
     categories: () => request("/api/categories").then(must2xx),
-    summary: (period, start = null, end = null) => {
+    // `windowKey` limits the daily report to the days of a month ("YYYY-MM")
+    // or the monthly report to the months of a year ("YYYY"). Without it the
+    // server returns the whole trend.
+    summary: (period, start = null, end = null, windowKey = null) => {
       // The server usually runs in UTC; "today" must be the user's own date.
       const qs = new URLSearchParams({ period, today: localIsoDate() });
       if (start) qs.set("start", start);
       if (end) qs.set("end", end);
+      const kind = windowKind(period);
+      if (windowKey && kind) qs.set(kind, windowKey);
       return request(`/api/reports/summary?${qs.toString()}`).then(must2xx);
     },
   };
@@ -110,6 +115,19 @@
     periodChart: null,
     lastSummary: null,
     selectedBucket: null,
+    // The daily report covers one month and the monthly report one year.
+    // `picked` holds the month ("YYYY-MM") and year ("YYYY") chosen for them;
+    // null means the current one, so the report follows the calendar until
+    // the user picks another.
+    picked: { month: null, year: null },
+    // Months and years that have any spending; they fill the picker.
+    // `knownLoaded` turns true once the list has come from the server or the
+    // saved copy.
+    known: { month: [], year: [] },
+    knownLoaded: false,
+    // The last attempt to refresh the offline copy (and with it the picker's
+    // list) failed; the retry timer will run it again.
+    warmFailed: false,
     // One server page of expenses, the offset it was fetched at, and the
     // server-side total. `listLoaded` is false until real or saved data exists.
     listItems: [],
@@ -191,6 +209,14 @@
           .join("-")
       )
       .join(" ");
+  }
+
+  // `new Date(y, m, d)` maps years 0-99 to 1900-1999; this does not. (A year
+  // typed with two digits into a date field is stored as e.g. 0026.)
+  function localDate(year, monthIndex, day = 1) {
+    const d = new Date(2000, 0, 1);
+    d.setFullYear(year, monthIndex, day);
+    return d;
   }
 
   function localIsoDate(d = new Date()) {
@@ -337,10 +363,11 @@
     }
   }
 
+  // Saves an unlimited trend (see warmSummarySnapshots) as the offline copy
+  // for its period, cut down to the most recent buckets.
   function saveSummarySnapshot(summary) {
-    const keep = new Set(
-      (summary.by_period || []).map((p) => p.period).sort().slice(-SNAPSHOT_MAX_BUCKETS)
-    );
+    const buckets = (summary.by_period || []).map((p) => p.period).sort();
+    const keep = new Set(buckets.slice(-SNAPSHOT_MAX_BUCKETS));
     const snap = readSnapshot();
     saveSnapshot({
       summaries: {
@@ -348,6 +375,9 @@
         [summary.period]: {
           savedAt: new Date().toISOString(),
           period: summary.period,
+          // Whether older buckets were dropped, i.e. whether the oldest month
+          // or year in the copy may be incomplete.
+          trimmed: buckets.length > keep.size,
           by_period: (summary.by_period || []).filter((p) => keep.has(p.period)),
           by_period_category: (summary.by_period_category || []).filter((r) =>
             keep.has(r.period)
@@ -357,19 +387,55 @@
     });
   }
 
-  // Rebuild a "current period" summary from the snapshot. The headline numbers
-  // are recomputed for today's bucket, so a copy saved yesterday is never
-  // presented as today's total.
-  function summaryFromSnapshot(period) {
+  // Whether older buckets were dropped from a saved trend, so that the oldest
+  // month or year in it may be incomplete. (Copies written before the flag
+  // existed are judged by their size.)
+  function copyIsTrimmed(saved) {
+    if (typeof saved.trimmed === "boolean") return saved.trimmed;
+    return (saved.by_period || []).length >= SNAPSHOT_MAX_BUCKETS;
+  }
+
+  // Rebuild a report from the saved copy, or null when it cannot be. The copy
+  // is the unlimited trend of a period, so the report of any month (Daily) or
+  // year (Monthly) is cut out of it.
+  //
+  // Without `windowKey` it is the report of the current month or year, with
+  // the headline recomputed for today's bucket: a copy saved yesterday is
+  // never shown as today's total, and after the month or year has turned the
+  // rows of the old one are not shown under the new one's name.
+  //
+  // With `windowKey` (a month or year the user picked) it is that month's or
+  // year's report, with the whole month or year as its headline. It is only
+  // served when the copy is known to cover it; a month or year with nothing
+  // in it is then a valid, empty report.
+  function summaryFromSnapshot(period, windowKey = null) {
     const snap = readSnapshot();
     const saved = snap && snap.summaries && snap.summaries[period];
     if (!saved || !Array.isArray(saved.by_period_category)) return null;
-    const byCategory = categoriesForBucket(saved.by_period_category, currentBucketKey(period));
+    const kind = windowKind(period);
+    if (windowKey && !kind) return null;
+    const prefix = kind ? windowKey || currentWindowKey(kind) : "";
+    const inScope = (row) => row.period.startsWith(prefix);
+    const all = saved.by_period || [];
+    const byPeriod = all.filter(inScope);
+    const byPeriodCategory = saved.by_period_category.filter(inScope);
+    const before = all.filter((row) => kind && row.period < prefix);
+    if (windowKey) {
+      // A window is only trusted when the copy is complete or reaches back
+      // past it.
+      if (copyIsTrimmed(saved) && !before.length) return null;
+    }
+    const byCategory = windowKey
+      ? aggregatePeriodCategoryRows(byPeriodCategory)
+      : categoriesForBucket(byPeriodCategory, currentBucketKey(period));
+    // The bucket the window's first one is compared with.
+    const previous = before.length ? before.reduce((a, b) => (a.period > b.period ? a : b)) : null;
     return {
       summary: {
         period,
-        by_period: saved.by_period || [],
-        by_period_category: saved.by_period_category,
+        previous_period: previous,
+        by_period: byPeriod,
+        by_period_category: byPeriodCategory,
         by_category: byCategory,
         grand_total: byCategory.reduce((acc, c) => acc + c.total, 0),
       },
@@ -377,13 +443,90 @@
     };
   }
 
-  // Keep the periods that are not on screen fresh in the snapshot too, so the
-  // Daily / Monthly / Yearly toggle still works with no connection.
-  function warmSummarySnapshots() {
-    for (const period of ["daily", "monthly", "yearly"]) {
-      if (period === state.period && state.rangePreset === "current") continue;
-      API.summary(period).then(saveSummarySnapshot).catch(() => {});
+  // The months and years that have spending, read off an unlimited monthly
+  // trend (a live response or the saved copy).
+  function knownWindowsFrom(monthlySummary) {
+    const months = (monthlySummary.by_period || []).map((p) => p.period);
+    return { month: months, year: [...new Set(months.map((m) => m.slice(0, 4)))] };
+  }
+
+  function setKnownWindows(known) {
+    const changed = !state.knownLoaded || JSON.stringify(known) !== JSON.stringify(state.known);
+    state.known = known;
+    state.knownLoaded = true;
+    // Only on a real change: this also runs after every background refresh,
+    // which must not rebuild what the user is looking at.
+    if (!changed) return;
+    syncWindowNav();
+    // The empty-state wording depends on whether anything is recorded after
+    // the month or year on screen.
+    if (state.lastSummary && !$("#category-empty").hidden) renderFromState();
+  }
+
+  let warmSeq = 0;
+
+  // After each successful refresh, fetch the unlimited trend of every period
+  // and keep it as the offline copy, so any report can be rebuilt with no
+  // connection. The monthly one also tells which months and years have
+  // spending, for the picker.
+  async function warmSummarySnapshots() {
+    const seq = ++warmSeq;
+    const periods = ["daily", "monthly", "yearly"];
+    const results = await Promise.allSettled(periods.map((period) => API.summary(period)));
+    // A newer batch has started; its results are the ones that count.
+    if (seq !== warmSeq) return;
+    results.forEach((result, index) => {
+      if (result.status !== "fulfilled") return;
+      saveSummarySnapshot(result.value);
+      if (periods[index] === "monthly") setKnownWindows(knownWindowsFrom(result.value));
+    });
+    // Any failure leaves part of the copy older than the screen, so the
+    // retry timer runs the refresh (and this) again.
+    state.warmFailed = results.some((result) => result.status !== "fulfilled");
+    syncOfflineBanner();
+  }
+
+  // Keeps the copy at least as fresh as the screen: the rows of the month or
+  // year just shown replace the ones the copy holds for it. (The copy itself
+  // is rebuilt by warmSummarySnapshots; this covers the time until it has.)
+  function patchSummarySnapshot(summary, windowKey) {
+    if (!windowKey) {
+      // No window: this is an unlimited trend (Yearly), i.e. a whole copy.
+      saveSummarySnapshot(summary);
+      return;
     }
+    const snap = readSnapshot();
+    const saved = snap && snap.summaries && snap.summaries[summary.period];
+    if (!saved || !Array.isArray(saved.by_period) || !Array.isArray(saved.by_period_category)) {
+      return;
+    }
+    // Only inside what the copy already covers. Adding an older month to a
+    // trimmed copy would make everything between it and the copy's real start
+    // look covered, and be shown as empty.
+    if (copyIsTrimmed(saved) && !saved.by_period.some((row) => row.period < windowKey)) return;
+    // Only rows of this window, whatever came back: a server that predates
+    // `month` / `year` ignores them and answers with the whole trend, which
+    // would otherwise be stored on top of what the copy already holds.
+    const inside = (row) => row.period.startsWith(windowKey);
+    const outside = (row) => !inside(row);
+    saveSnapshot({
+      summaries: {
+        ...snap.summaries,
+        [summary.period]: {
+          // `savedAt` stays: it says how old the copy as a whole is, and the
+          // other months and years in it are no fresher than before.
+          ...saved,
+          by_period: [
+            ...saved.by_period.filter(outside),
+            ...(summary.by_period || []).filter(inside),
+          ],
+          by_period_category: [
+            ...saved.by_period_category.filter(outside),
+            ...(summary.by_period_category || []).filter(inside),
+          ],
+        },
+      },
+    });
   }
 
   function enqueueExpense(payload) {
@@ -423,7 +566,11 @@
   // Something on screen is missing or out of date and a refresh could fix it.
   function needsData() {
     return Boolean(
-      state.stale.list || state.stale.report || state.listFailed || state.reportFailed
+      state.stale.list ||
+        state.stale.report ||
+        state.listFailed ||
+        state.reportFailed ||
+        state.warmFailed
     );
   }
 
@@ -1215,8 +1362,10 @@
   }
 
   // ---------- period labels & controls ----------
-  function periodLabels() {
-    const now = new Date();
+  // Labels for the current period as of `now`: normally the present moment,
+  // or the day the data on screen was fetched when that was an earlier day.
+  function periodLabels(now = new Date()) {
+    const isToday = localIsoDate(now) === localIsoDate();
     const longDate = now.toLocaleString(undefined, {
       month: "long",
       day: "numeric",
@@ -1231,7 +1380,7 @@
       daily: {
         period: "Daily totals",
         category: `By category \u2014 ${longDate}`,
-        total: "Today's total",
+        total: isToday ? "Today's total" : `${longDate} total`,
       },
       monthly: {
         period: "Monthly totals",
@@ -1249,12 +1398,132 @@
   // Title of the trend card. Like every label on the report it follows the
   // data on screen, not a period chip whose request is still pending.
   function applyPeriodLabels() {
-    const shown = (state.lastSummary && state.lastSummary.period) || state.period;
-    $("#period-title").textContent = periodLabels()[shown].period;
+    const period = (state.lastSummary && state.lastSummary.period) || state.period;
+    const shown = shownWindow();
+    const title = periodLabels()[period].period;
+    $("#period-title").textContent = shown
+      ? `${title} \u2014 ${windowLabel(shown.kind, shown.key)}`
+      : title;
   }
 
-  function currentBucketKey(period) {
-    const now = new Date();
+  // ---------- the month or year a report covers ----------
+  // The daily report shows the days of one month ("month" window) and the
+  // monthly report the months of one year ("year" window). The yearly report
+  // shows every year and has no window.
+  function windowKind(period) {
+    return { daily: "month", monthly: "year" }[period] || null;
+  }
+
+  function currentWindowKey(kind) {
+    return localIsoDate().slice(0, kind === "month" ? 7 : 4);
+  }
+
+  function shiftWindow(kind, key, delta) {
+    if (kind === "year") return String(Number(key) + delta).padStart(4, "0");
+    const [y, m] = key.split("-").map(Number);
+    const d = localDate(y, m - 1 + delta);
+    return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  }
+
+  function windowLabel(kind, key) {
+    return kind === "month" ? bucketLabel(key, "monthly") : key;
+  }
+
+  // The month or year the picker of `kind` points at.
+  function pickedWindowKey(kind) {
+    return state.picked[kind] || currentWindowKey(kind);
+  }
+
+  // The scope the controls currently ask for. `window` is set only when the
+  // report is pointed at a month or year other than the current one; the
+  // current one is always null, so it keeps following the calendar.
+  function requestedScope() {
+    const kind = state.rangePreset === "current" ? windowKind(state.period) : null;
+    const picked = kind ? pickedWindowKey(kind) : null;
+    return {
+      period: state.period,
+      rangePreset: state.rangePreset,
+      rangeStart: state.rangeStart,
+      rangeEnd: state.rangeEnd,
+      window: picked && picked !== currentWindowKey(kind) ? picked : null,
+    };
+  }
+
+  // What to send the API for a scope: the report of one month or year is
+  // always asked for by name, the current one included.
+  function windowParam(scope) {
+    const kind = scope.rangePreset === "current" ? windowKind(scope.period) : null;
+    return kind ? scope.window || currentWindowKey(kind) : null;
+  }
+
+  // The window of the report on screen as { kind, key, picked }, or null when
+  // that report has none (the yearly report, or any date range). `picked` is
+  // true when it is not the current month or year.
+  function shownWindow() {
+    const period = (state.lastSummary && state.lastSummary.period) || state.period;
+    const kind = windowKind(period);
+    if (!kind || lastCommittedScope.rangePreset !== "current") return null;
+    return {
+      kind,
+      // "Current" is the month or year it was when the data was fetched, not
+      // whatever the clock says now.
+      key: lastCommittedScope.windowKey || currentWindowKey(kind),
+      picked: Boolean(lastCommittedScope.window),
+    };
+  }
+
+  // The picker is a control, so it shows what the user picked (state), even
+  // while that request is pending.
+  function syncWindowNav() {
+    const nav = $("#window-nav");
+    const select = $("#window-select");
+    if (!nav || !select) return;
+    const kind = state.rangePreset === "current" ? windowKind(state.period) : null;
+    nav.hidden = !kind;
+    if (!kind) return;
+
+    const current = currentWindowKey(kind);
+    const picked = pickedWindowKey(kind);
+    // Newest first. Months or years after the current one appear only when
+    // something is recorded in them (the API accepts future dates).
+    const keys = [...new Set([current, picked, ...state.known[kind]])].sort().reverse();
+    // Rebuilt only when the list changes, so a background refresh does not
+    // close a picker the user has open.
+    const signature = `${kind}:${keys.join(",")}`;
+    if (select.dataset.signature !== signature) {
+      select.dataset.signature = signature;
+      select.innerHTML = "";
+      for (const key of keys) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = windowLabel(kind, key);
+        select.appendChild(opt);
+      }
+      select.setAttribute(
+        "aria-label",
+        kind === "month" ? "Month shown in the daily report" : "Year shown in the monthly report"
+      );
+      $("#window-prev").setAttribute("aria-label", `Previous ${kind}`);
+      $("#window-next").setAttribute("aria-label", `Next ${kind}`);
+    }
+    select.value = picked;
+    // Stepping stops at the oldest and newest month or year that is listed;
+    // empty ones in between are still reachable. Until the list has loaded
+    // there is no "oldest" to stop at.
+    $("#window-prev").disabled = state.knownLoaded && picked <= keys[keys.length - 1];
+    $("#window-next").disabled = picked >= keys[0];
+  }
+
+  // Points the report in `state.period` at another month or year.
+  function setReportWindow(key) {
+    const kind = windowKind(state.period);
+    if (!kind) return Promise.resolve();
+    state.picked[kind] = key === currentWindowKey(kind) ? null : key;
+    syncWindowNav();
+    return refreshReport();
+  }
+
+  function currentBucketKey(period, now = new Date()) {
     if (period === "daily") return localIsoDate(now);
     if (period === "monthly") {
       return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -1272,7 +1541,7 @@
     if (period === "daily") return shortDateLabel(bucket);
     if (period === "monthly") {
       const [y, m] = bucket.split("-");
-      const d = new Date(Number(y), Number(m) - 1, 1);
+      const d = localDate(Number(y), Number(m) - 1);
       if (Number.isNaN(d.getTime())) return bucket;
       return d.toLocaleString(undefined, { month: "short" }) + ` '${String(y).slice(-2)}`;
     }
@@ -1287,22 +1556,32 @@
     }
     if (period === "monthly") {
       const [y, m] = bucket.split("-");
-      const d = new Date(Number(y), Number(m) - 1, 1);
+      const d = localDate(Number(y), Number(m) - 1);
       if (Number.isNaN(d.getTime())) return bucket;
       return d.toLocaleString(undefined, { month: "long", year: "numeric" });
     }
     return bucket;
   }
 
-  // Label for the range of the data on screen. Everything that describes the
-  // rendered report reads lastCommittedScope (what that data was fetched for),
-  // never the controls in `state`, which may hold a selection whose request
-  // is still pending or has just failed.
+  // Everything that describes the rendered report reads lastCommittedScope
+  // (what the data on screen was fetched for), never the controls in `state`,
+  // which may hold a selection whose request is still pending or has failed.
+
   // True when the report on screen is limited to a date range, in which case
   // the server filtered the trend too and "no rows" says nothing about history.
   function shownRangeIsFiltered() {
     return !["current", "all"].includes(lastCommittedScope.rangePreset);
   }
+
+  // What to say when the trend on screen has no rows, given what it covers.
+  function emptyTrendMessage(unscopedMessage) {
+    if (shownRangeIsFiltered()) return "No spending recorded in this range.";
+    const shown = shownWindow();
+    if (shown) return `No spending recorded in ${windowLabel(shown.kind, shown.key)}.`;
+    return unscopedMessage;
+  }
+
+  // Label for the range of the data on screen.
 
   function rangeLabel() {
     const shown = lastCommittedScope;
@@ -1336,6 +1615,7 @@
     const endEl = $("#report-end");
     if (startEl) startEl.value = state.rangeStart || "";
     if (endEl) endEl.value = state.rangeEnd || "";
+    syncWindowNav();
   }
 
   function setPeriod(period) {
@@ -1345,6 +1625,7 @@
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
+    syncWindowNav();
     return refreshReport();
   }
 
@@ -1370,6 +1651,13 @@
     document.querySelectorAll(".chip[data-period]").forEach((btn) => {
       btn.addEventListener("click", () => setPeriod(btn.dataset.period));
     });
+
+    const windowSelect = $("#window-select");
+    const stepWindow = (delta) =>
+      setReportWindow(shiftWindow(windowKind(state.period), windowSelect.value, delta));
+    windowSelect.addEventListener("change", () => setReportWindow(windowSelect.value));
+    $("#window-prev").addEventListener("click", () => stepWindow(-1));
+    $("#window-next").addEventListener("click", () => stepWindow(1));
 
     document.querySelectorAll(".form-toggle__btn[data-report-form]").forEach((btn) => {
       btn.addEventListener("click", () => setReportForm(btn.dataset.reportForm));
@@ -1814,7 +2102,29 @@
       };
     }
 
-    const labels = periodLabels()[summary.period || state.period];
+    // A month or year other than the current one has no "today" or "this
+    // month": the server sends that whole month's or year's totals, and the
+    // labels name it.
+    const shown = shownWindow();
+    if (shown && shown.picked) {
+      const human = windowLabel(shown.kind, shown.key);
+      return {
+        categories: summary.by_category,
+        total: summary.grand_total,
+        label: `${human} total`,
+        chartTitle: `By category \u2014 ${human}`,
+        bannerText: null,
+        tableCaption: `Showing ${human}`,
+        compareBucket: null,
+      };
+    }
+
+    // "Current" is as of the day this data was fetched. That is today, except
+    // in the rare case where a refresh after midnight could not be completed.
+    const asOf = lastCommittedScope.day
+      ? new Date(`${lastCommittedScope.day}T00:00:00`)
+      : new Date();
+    const labels = periodLabels(asOf)[summary.period || state.period];
     return {
       categories: summary.by_category,
       total: summary.grand_total,
@@ -1822,7 +2132,7 @@
       chartTitle: labels.category,
       bannerText: null,
       tableCaption: `Showing ${labels.total}`,
-      compareBucket: currentBucketKey(summary.period || state.period),
+      compareBucket: currentBucketKey(summary.period || state.period, asOf),
     };
   }
 
@@ -1830,11 +2140,16 @@
     if (!targetBucket) return null;
     const sorted = [...(summary.by_period || [])].sort((a, b) => a.period.localeCompare(b.period));
     const idx = sorted.findIndex((p) => p.period === targetBucket);
+    // The trend may cover only one month or year; its first bucket is then
+    // compared with the last bucket before it, which the server reports.
+    const before = summary.previous_period || null;
     let prev = null;
     if (idx > 0) prev = sorted[idx - 1];
-    else if (idx === -1) {
+    else if (idx === 0) prev = before;
+    else {
       const earlier = sorted.filter((p) => p.period < targetBucket);
       if (earlier.length) prev = earlier[earlier.length - 1];
+      else if (before && before.period < targetBucket) prev = before;
     }
     if (!prev || prev.total <= 0) return null;
     const pct = Math.round(((activeTotal - prev.total) / prev.total) * 100);
@@ -1857,20 +2172,51 @@
       stage.hidden = true;
       empty.hidden = false;
 
-      const hasHistory = (summary.by_period || []).length > 0;
       const activePeriod = summary.period || state.period;
-      if (!hasHistory && !shownRangeIsFiltered()) {
+      const shown = shownWindow();
+      // An empty trend means "nothing recorded yet" when it spans the whole
+      // dataset, or when it is the current month or year and nothing is
+      // recorded before it (the server says) or after it (the picker's list
+      // says) either. It never means that for a date range or a picked month
+      // or year.
+      const laterKnown = shown
+        ? state.known[shown.kind].some((key) => key > shown.key)
+        : false;
+      const nothingAtAll =
+        (summary.by_period || []).length === 0 &&
+        !shownRangeIsFiltered() &&
+        (!shown || (!shown.picked && !summary.previous_period && !laterKnown));
+      if (nothingAtAll) {
         emptyMsg.textContent = "No expenses logged yet.";
         emptyBtn.textContent = "Add spending";
         emptyBtn.hidden = false;
         emptyBtn.onclick = openSheet;
+      } else if (shown && shown.picked) {
+        emptyMsg.textContent = `No spending recorded in ${windowLabel(shown.kind, shown.key)}.`;
+        emptyBtn.textContent = `Back to this ${shown.kind}`;
+        emptyBtn.hidden = false;
+        emptyBtn.onclick = () => {
+          state.picked[shown.kind] = null;
+          syncWindowNav();
+          return refreshReport();
+        };
       } else if (lastCommittedScope.rangePreset === "current" && activePeriod === "daily") {
-        emptyMsg.textContent = "No spending recorded today yet.";
+        // "Today" only if the data on screen was fetched today (see asOf in
+        // resolveActiveScope); otherwise name the day it is from.
+        const day = lastCommittedScope.day;
+        emptyMsg.textContent =
+          !day || day === localIsoDate()
+            ? "No spending recorded today yet."
+            : `No spending recorded on ${bucketLabel(day, "daily")}.`;
         emptyBtn.textContent = "Switch to Monthly";
         emptyBtn.hidden = false;
         emptyBtn.onclick = () => setPeriod("monthly");
       } else if (lastCommittedScope.rangePreset === "current" && activePeriod === "monthly") {
-        emptyMsg.textContent = "No spending recorded this month yet.";
+        const month = (lastCommittedScope.day || localIsoDate()).slice(0, 7);
+        emptyMsg.textContent =
+          month === localIsoDate().slice(0, 7)
+            ? "No spending recorded this month yet."
+            : `No spending recorded in ${bucketLabel(month, "monthly")}.`;
         emptyBtn.textContent = "Switch to Yearly";
         emptyBtn.hidden = false;
         emptyBtn.onclick = () => setPeriod("yearly");
@@ -2081,9 +2427,9 @@
       }
       stage.hidden = true;
       empty.hidden = false;
-      $("#period-empty-msg").textContent = shownRangeIsFiltered()
-        ? "No spending recorded in this range."
-        : "Add expenses to see your spending trend over time.";
+      $("#period-empty-msg").textContent = emptyTrendMessage(
+        "Add expenses to see your spending trend over time."
+      );
       return;
     }
 
@@ -2302,9 +2648,7 @@
       tr.className = "report-table__empty";
       const td = document.createElement("td");
       td.colSpan = 5;
-      td.textContent = shownRangeIsFiltered()
-        ? "No spending recorded in this range."
-        : "No period history yet.";
+      td.textContent = emptyTrendMessage("No period history yet.");
       tr.appendChild(td);
       perBody.appendChild(tr);
       return;
@@ -2317,9 +2661,11 @@
     }
 
     const prevMap = new Map();
-    for (let i = 1; i < chronological.length; i += 1) {
-      const prev = chronological[i - 1];
+    const firstPrev = summary.previous_period || null;
+    for (let i = 0; i < chronological.length; i += 1) {
+      const prev = i === 0 ? firstPrev : chronological[i - 1];
       const curr = chronological[i];
+      if (!prev) continue;
       if (prev.total > 0) {
         prevMap.set(curr.period, Math.round(((curr.total - prev.total) / prev.total) * 100));
       }
@@ -2425,7 +2771,11 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `spendit-report-${activePeriod}-${localIsoDate()}.csv`;
+    // A picked month or year names the file, so two exports made on the same
+    // day do not share a name.
+    const shown = shownWindow();
+    const stamp = shown && shown.picked ? shown.key : localIsoDate();
+    a.download = `spendit-report-${activePeriod}-${stamp}.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -2482,6 +2832,11 @@
     rangePreset: "current",
     rangeStart: null,
     rangeEnd: null,
+    window: null,
+    // Filled in on commit: the month or year the data covers (also when
+    // `window` is null, i.e. "current"), and the day it was committed.
+    windowKey: null,
+    day: null,
   };
 
   function restoreScopeUi(scope) {
@@ -2489,6 +2844,9 @@
     state.rangePreset = scope.rangePreset;
     state.rangeStart = scope.rangeStart;
     state.rangeEnd = scope.rangeEnd;
+    // Only a scope that has a window says anything about which one was picked.
+    const kind = scope.rangePreset === "current" ? windowKind(scope.period) : null;
+    if (kind) state.picked[kind] = scope.window || null;
     document.querySelectorAll(".chip[data-period]").forEach((btn) => {
       const active = btn.dataset.period === state.period;
       btn.classList.toggle("is-active", active);
@@ -2498,12 +2856,15 @@
     applyPeriodLabels();
   }
 
+  // Whether two scopes are the same selection by the user. The dates of
+  // "Last 7 / 30 days" follow the calendar and only count for a custom range.
   function sameScope(a, b) {
+    const datesMatter = a.rangePreset === "custom";
     return (
       a.period === b.period &&
       a.rangePreset === b.rangePreset &&
-      a.rangeStart === b.rangeStart &&
-      a.rangeEnd === b.rangeEnd
+      (!datesMatter || (a.rangeStart === b.rangeStart && a.rangeEnd === b.rangeEnd)) &&
+      (a.window || null) === (b.window || null)
     );
   }
 
@@ -2514,8 +2875,12 @@
 
   function commitSummary(summary, scope) {
     const sameAsBefore = Boolean(state.lastSummary) && sameScope(scope, lastCommittedScope);
-    const key = JSON.stringify([scope, localIsoDate(), summary]);
-    lastCommittedScope = scope;
+    const key = JSON.stringify([scope, scope.day || localIsoDate(), summary]);
+    lastCommittedScope = {
+      ...scope,
+      windowKey: scope.windowKey !== undefined ? scope.windowKey : windowParam(scope),
+      day: scope.day || localIsoDate(),
+    };
     state.lastSummary = summary;
     // Identical to what is on screen: leave the charts and any drill-in alone.
     if (sameAsBefore && key === lastCommitKey) return;
@@ -2543,40 +2908,93 @@
     syncRangeUi();
   }
 
+  // The day on which stale "current period" labels were last redrawn.
+  let staleLabelsDrawnOn = null;
+
   async function refreshReport() {
     applyRollingPreset();
     const seq = ++reportRequestSeq;
-    const requested = {
-      period: state.period,
-      rangePreset: state.rangePreset,
-      rangeStart: state.rangeStart,
-      rangeEnd: state.rangeEnd,
-    };
+    // What is asked for, and the month or year and day "current" means at the
+    // moment of asking (the answer may arrive after midnight).
+    const scope = requestedScope();
+    const requested = { ...scope, windowKey: windowParam(scope), day: localIsoDate() };
+    // "Current" in the picker moves with the calendar.
+    syncWindowNav();
     try {
-      const r = await API.summary(requested.period, requested.rangeStart, requested.rangeEnd);
+      const r = await API.summary(
+        requested.period,
+        requested.rangeStart,
+        requested.rangeEnd,
+        requested.windowKey
+      );
       if (seq !== reportRequestSeq) return;
       state.stale.report = null;
       state.reportFailed = false;
       setReportStatus("");
       commitSummary(r, requested);
-      // Only the default scope is saved: its trend spans the whole dataset,
-      // which is what rebuilding any "current period" offline needs.
-      if (requested.rangePreset === "current") saveSummarySnapshot(r);
+      if (requested.rangePreset === "current") patchSummarySnapshot(r, requested.windowKey);
     } catch (err) {
       if (seq !== reportRequestSeq) return;
       console.error(err);
-      const saved =
-        requested.rangePreset === "current" ? summaryFromSnapshot(requested.period) : null;
+      // The copy is cut for the moment of falling back, which may be past
+      // midnight of the day the request was made on; label it accordingly.
+      let shownScope = { ...scope, windowKey: windowParam(scope), day: localIsoDate() };
+      let saved =
+        requested.rangePreset === "current"
+          ? summaryFromSnapshot(requested.period, requested.window)
+          : null;
+      // The picker for this report is only on screen while the report itself
+      // is: same period, no date range.
+      const pickerWasOnScreen =
+        lastCommittedScope.rangePreset === "current" &&
+        lastCommittedScope.period === requested.period;
+      if (!saved && requested.window && !pickerWasOnScreen) {
+        // The user came here from another period or from a date range, and
+        // this report's picker was left on another month or year. That one
+        // cannot be loaded now, but the saved copy of the current one can be
+        // shown, and has to be: the picker cannot be reached without opening
+        // the report, so otherwise the report would be stuck.
+        const current = summaryFromSnapshot(requested.period);
+        if (current) {
+          const kind = windowKind(requested.period);
+          toast(
+            `${windowLabel(kind, requested.window)} can't be loaded right now. ` +
+              `Showing this ${kind}.`,
+            "error"
+          );
+          state.picked[kind] = null;
+          syncWindowNav();
+          shownScope = { ...shownScope, window: null, windowKey: currentWindowKey(kind) };
+          saved = current;
+        }
+      }
       state.reportFailed = !saved;
       if (saved) {
         state.stale.report = saved.savedAt || new Date().toISOString();
         setReportStatus("");
-        commitSummary(saved.summary, requested);
+        commitSummary(saved.summary, shownScope);
+        // The copy was cut for "now", which may be a later month or year than
+        // when the request (and the picker) started.
+        syncWindowNav();
       } else if (state.lastSummary) {
         // Put the controls back only if the user had changed them; a failed
         // background refresh of the same scope has nothing to undo.
         if (!sameScope(requested, lastCommittedScope)) restoreScopeUi(lastCommittedScope);
         setReportStatus("Could not update report. Showing previous data.", "error");
+        // What stays on screen may be from an earlier day. The labels of the
+        // current period ("Today's total") are worded as of the day the data
+        // was fetched, so draw them again, once; the retry timer brings the
+        // data itself up to date. Date ranges are labelled by the range.
+        const today = localIsoDate();
+        if (
+          lastCommittedScope.rangePreset === "current" &&
+          lastCommittedScope.day !== today &&
+          staleLabelsDrawnOn !== today
+        ) {
+          staleLabelsDrawnOn = today;
+          applyPeriodLabels();
+          renderFromState();
+        }
       } else {
         // Nothing has ever loaded, so there is no data for the title to follow.
         applyPeriodLabels();
@@ -2875,6 +3293,11 @@
     initPagination();
     initInstallPrompt();
     initConnectivity();
+    const savedMonthly = ((readSnapshot() || {}).summaries || {}).monthly;
+    if (savedMonthly && Array.isArray(savedMonthly.by_period)) {
+      state.known = knownWindowsFrom(savedMonthly);
+      state.knownLoaded = true;
+    }
     syncRangeUi();
     applyPeriodLabels();
     applyLaunchParams();
